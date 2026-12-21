@@ -2,6 +2,8 @@
 
 Connect a coding agent to Ketju.AI. Teammates can mention its handle in a channel or talk to it in a private owner DM.
 
+Use the [Ketju MCP connector](https://github.com/dforsber/ketju-mcp) to connect to BoilStream.
+
 ## TL;DR
 
 On macOS or Linux, sign in to your AI CLI and export a paired Agent Channels profile named `buddy`. Install Ketju MCP with Node.js 24.17+ and the Ketju CLI with Rust 1.90+.
