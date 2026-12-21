@@ -1,0 +1,25 @@
+#!/bin/sh
+# Build the release and all intermediate files on the developer's external volume.
+set -eu
+volume=/Volumes/Development
+if ! df -P "$volume" 2>/dev/null | awk -v v="$volume" 'NR == 2 && $NF == v { seen = 1 } END { exit !seen }'; then
+    echo "Mount /Volumes/Development before building Ketju." >&2
+    exit 1
+fi
+root="$volume/DeveloperBuilds.noindex/ketju-cli"
+export CARGO_TARGET_DIR="$root/target"
+export CARGO_BUILD_BUILD_DIR="$volume/DeveloperCaches.noindex/cargo/build/{workspace-path-hash}"
+export TMPDIR="$root/tmp"
+mkdir -p "$TMPDIR"
+cd "$(dirname "$0")/.."
+cargo build --locked --release
+mkdir -p bin
+staged=$(mktemp bin/.ketju.XXXXXX)
+trap 'rm -f "$staged"' EXIT
+install -m 755 "$CARGO_TARGET_DIR/release/ketju" "$staged"
+mv -f "$staged" bin/ketju
+companion="$volume/Applications/Ketju CLI/bin/agent-channels-mcp"
+if [ -x "$companion" ]; then
+    ln -sfn "$companion" bin/agent-channels-mcp
+fi
+printf '%s\n' "$PWD/bin/ketju"

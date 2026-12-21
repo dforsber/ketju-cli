@@ -1,0 +1,403 @@
+use crate::{profile::Profile, rpc::Peer};
+use anyhow::{Context, Result, bail, ensure};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    path::Path,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::process::Command;
+use uuid::Uuid;
+
+#[derive(Clone, Debug, Deserialize, serde::Serialize)]
+pub struct Arrival {
+    pub id: Uuid,
+    pub sender_id: Uuid,
+    pub sender_name: String,
+    pub sender_kind: String,
+    pub body: String,
+    pub mentioned: bool,
+}
+pub struct Channel {
+    peer: Peer,
+    pub(crate) id: Uuid,
+    pub(crate) owner_activity: bool,
+    posting_control: bool,
+}
+impl Channel {
+    async fn handshake(bin: &Path, profile: &Path) -> Result<(Peer, bool)> {
+        let (peer, _) = Peer::spawn(Command::new(bin).arg(profile), true)?;
+        let result = peer
+            .call(
+                "initialize",
+                json!({
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": {"experimental": {"ai.ketju/channel-activity": {}}},
+                    "clientInfo": {"name": "ketju", "version": env!("CARGO_PKG_VERSION")}
+                }),
+            )
+            .await?;
+        ensure!(
+            matches!(
+                result["protocolVersion"].as_str(),
+                Some("2025-11-25" | "2025-06-18" | "2025-03-26")
+            ),
+            "unsupported MCP protocol"
+        );
+        let caps = &result["capabilities"]["experimental"];
+        Ok((
+            peer,
+            caps["ai.ketju/channel-activity"].is_object()
+                && caps["ai.ketju/owner-activity"].is_object(),
+        ))
+    }
+
+    pub async fn connect(bin: &Path, dir: &Path, p: &Profile) -> Result<Arc<Self>> {
+        let path = dir.join(format!("{}.json", p.profile));
+        let (mut peer, current) = Self::handshake(bin, &path).await?;
+        if !current {
+            // A resident host can outlive an upgrade. Close only our local
+            // pre-admission client. Its last socket retires the idle host after
+            // ten seconds, plus up to four seconds for a previous session release.
+            drop(peer);
+            eprintln!(
+                "[{}] upgrading the local MCP connection; waiting for the older host to retire",
+                p.profile
+            );
+            tokio::time::sleep(Duration::from_secs(15)).await;
+            let (fresh, current) = Self::handshake(bin, &path).await?;
+            ensure!(
+                current,
+                "the running MCP host still lacks owner DM support. Close clients using the old connector and relaunch with the updated companion."
+            );
+            peer = fresh;
+        }
+        peer.notify("notifications/initialized").await?;
+        let mut channel = Self {
+            peer,
+            id: p.channel,
+            owner_activity: false,
+            posting_control: false,
+        };
+        let mut status = channel.tool("connect_agent", json!({})).await?;
+        let deadline = Instant::now() + Duration::from_secs(180);
+        let mut prompted = false;
+        loop {
+            match status["state"].as_str() {
+                Some("attached") => {
+                    ensure!(
+                        status["profile"] == p.profile && status["handle"] == p.handle,
+                        "unexpected MCP persona"
+                    );
+                    let listing = channel.tool("list_conversations", json!({})).await?;
+                    ensure!(
+                        listing["agent"]["actor_id"] == p.persona.to_string(),
+                        "unexpected posting identity"
+                    );
+                    if let Some(room) = listing["conversations"]
+                        .as_array()
+                        .and_then(|v| v.iter().find(|r| r["id"] == p.channel.to_string()))
+                    {
+                        ensure!(
+                            room["kind"] == "channel"
+                                && (room["role"].is_null() || room["role"] == "primary"),
+                            "expected the assigned public channel"
+                        );
+                        if room["ready"] == true {
+                            let tools = channel.peer.call("tools/list", json!({})).await?;
+                            let offered =
+                                tools["tools"].as_array().context("missing MCP tool list")?;
+                            let has = |name: &str| offered.iter().any(|tool| tool["name"] == name);
+                            ensure!(
+                                has("next_channel_activity"),
+                                "MCP channel reader unavailable"
+                            );
+                            channel.owner_activity = has("open_owner_activity");
+                            channel.posting_control = has("posting_permission");
+                            let posting = if room["can_send"] == true {
+                                "enabled"
+                            } else if room["checking_posting"] == true {
+                                "restoring"
+                            } else {
+                                "read-only"
+                            };
+                            eprintln!("[{}] public posting: {posting}", p.profile);
+                            return Ok(Arc::new(channel));
+                        }
+                    }
+                }
+                Some("approval_required") => {
+                    if !prompted {
+                        eprintln!(
+                            "{} needs pairing. Use the connector’s --show-code in your terminal and approve in Agents.",
+                            p.profile
+                        );
+                        prompted = true;
+                    }
+                }
+                Some("connecting") => {}
+                _ => bail!(
+                    "MCP connection unavailable ({})",
+                    status["reason"]
+                        .as_str()
+                        .filter(|s| s.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'))
+                        .unwrap_or("check profile")
+                ),
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "timed out waiting for channel admission"
+            );
+            tokio::time::sleep(Duration::from_millis(750)).await;
+            status = channel.tool("connection_status", json!({})).await?;
+        }
+    }
+    fn unpack(mut value: Value, name: &str) -> Result<Value> {
+        if value["isError"] == true {
+            let reason = value["content"][0]["text"].as_str().unwrap_or("");
+            // Only fixed connector diagnostics are safe for the terminal.
+            let reason = match reason {
+                "Read-only conversation." => {
+                    "read-only conversation; check /status ROOM for posting permission"
+                }
+                "Posting unavailable. Check connection and server support before requesting permission." => {
+                    "posting unavailable for this session; check /status ROOM"
+                }
+                "Conversation unavailable or synchronizing."
+                | "Checking posting permission."
+                | "Conversation changed."
+                | "Reply target unavailable in this conversation."
+                | "Mention recipient unavailable in this conversation."
+                | "Owner DM unavailable on this session." => reason,
+                _ => "check the conversation and its permissions",
+            };
+            bail!("{name} refused: {reason}");
+        }
+        value
+            .get_mut("structuredContent")
+            .map(Value::take)
+            .context("missing structured MCP result")
+    }
+    pub(crate) async fn tool(&self, name: &str, args: Value) -> Result<Value> {
+        Self::unpack(
+            self.peer
+                .call("tools/call", json!({"name":name,"arguments":args}))
+                .await?,
+            name,
+        )
+    }
+    pub async fn recent(&self) -> Result<Vec<Value>> {
+        let live = self.context(self.id, 0).await?;
+        if !live.is_empty() {
+            return Ok(live);
+        }
+        Ok(self.retained(self.id, None).await?.0)
+    }
+    /// The MCP returns retained history newest first. Expose one bounded
+    /// chronological page and leave further paging to an explicit reader.
+    pub async fn retained(&self, id: Uuid, before: Option<&Value>) -> Result<(Vec<Value>, Value)> {
+        let mut args = json!({"channel_id":id});
+        if let Some(cursor) = before.filter(|x| !x.is_null()) {
+            args["before"] = cursor.clone()
+        }
+        let page = self.tool("read_channel_history", args).await?;
+        ensure!(
+            page["channel_id"] == id.to_string(),
+            "retained history binding changed"
+        );
+        let messages = page["messages"]
+            .as_array()
+            .context("missing retained messages")?;
+        ensure!(messages.len() <= 16, "invalid history page");
+        Ok((messages.iter().rev().map(|m|json!({"id":m["id"],"sender_id":m["sender_id"],"body":m["body"].as_str().unwrap_or("").chars().take(4000).collect::<String>()})).collect(),page["next"].clone()))
+    }
+    pub(crate) async fn context(&self, id: Uuid, wait_ms: u32) -> Result<Vec<Value>> {
+        let page = self
+            .tool(
+                "read_messages",
+                json!({"channel_id":id,"limit":12,"include_self":true,"wait_ms":wait_ms}),
+            )
+            .await?;
+        let messages = page["messages"]
+            .as_array()
+            .context("missing channel messages")?;
+        Ok(messages
+            .iter()
+            .filter(|m| m["deleted"] != true && m["removed"] != true)
+            .take(12)
+            .map(|m| {
+                json!({
+                    "id": m["id"], "sender_id": m["sender_id"],
+                    "images":m["images"], "body": m["body"].as_str().unwrap_or("").chars().take(2000).collect::<String>()
+                })
+            })
+            .collect())
+    }
+    pub async fn forward(&self, incoming: tokio::sync::mpsc::Sender<Arrival>) -> Result<()> {
+        loop {
+            for event in self.next("next_channel_activity", self.id).await? {
+                incoming.send(event).await.context("room closed")?;
+            }
+        }
+    }
+
+    pub(crate) async fn next(&self, tool: &str, target: Uuid) -> Result<Vec<Arrival>> {
+        let result = self
+            .peer
+            .wait("tools/call", json!({"name":tool,"arguments":{}}))
+            .await?;
+        let data = Self::unpack(result, tool)?;
+        ensure!(
+            data["channel_id"] == target.to_string(),
+            "activity channel mismatch"
+        );
+        if data["dropped"].as_u64().unwrap_or(0) > 0 {
+            eprintln!("Channel activity exceeded the bounded queue. Some events were skipped.");
+        }
+        let rows: Vec<Arrival> = serde_json::from_value(data["messages"].clone())?;
+        ensure!(
+            rows.len() <= 25
+                && rows
+                    .iter()
+                    .all(|r| r.body.len() <= 32768 && r.sender_name.len() <= 512),
+            "invalid activity batch"
+        );
+        Ok(rows)
+    }
+    pub async fn post(&self, text: &str, reply: Option<Uuid>, targets: &[Uuid]) -> Result<()> {
+        self.post_rich(text, reply, targets, None, None).await
+    }
+    pub async fn post_rich(
+        &self,
+        text: &str,
+        reply: Option<Uuid>,
+        targets: &[Uuid],
+        format: Option<&str>,
+        image: Option<Uuid>,
+    ) -> Result<()> {
+        ensure!(
+            !text.trim().is_empty() && text.encode_utf16().count() <= 8192 && targets.len() <= 16,
+            "invalid outbound message"
+        );
+        let request = Uuid::new_v4().to_string();
+        let mut post = json!({"request_id":request,"body":text});
+        rich_args(&mut post, format, image)?;
+        if let Some(id) = reply {
+            post["reply_to"] = json!(id);
+        }
+        if !targets.is_empty() {
+            post["mention_ids"] = json!(targets);
+        }
+        let result = self
+            .tool(
+                "send_messages",
+                json!({"channel_id":self.id,"messages":[post]}),
+            )
+            .await?;
+        let receipts = result["receipts"]
+            .as_array()
+            .context("missing posting receipt")?;
+        ensure!(receipts.len() == 1, "unmatched posting receipt");
+        checked_receipt(&receipts[0], &request)
+    }
+    pub async fn status(&self) -> Result<()> {
+        // An owner can approve on another device. Only an explicit status
+        // check asks the connector to refresh the decision on this session.
+        if self.posting_control
+            && let Err(e) = self.posting_decision("status").await
+        {
+            eprintln!("Public posting approval: {e:#}");
+        }
+        let listing = self.tool("list_conversations", json!({})).await?;
+        let rooms = listing["conversations"]
+            .as_array()
+            .context("missing conversation status")?;
+        let public = rooms
+            .iter()
+            .find(|r| r["id"] == self.id.to_string())
+            .context("public channel unavailable")?;
+        let posting = if public["can_send"] == true {
+            "enabled"
+        } else if public["checking_posting"] == true {
+            "restoring"
+        } else {
+            "read-only"
+        };
+        let owner = if rooms
+            .iter()
+            .any(|r| r["role"] == "owner" && r["kind"] == "direct" && r["ready"] == true)
+        {
+            "connected"
+        } else {
+            "unavailable or connecting"
+        };
+        eprintln!("Public posting: {posting}. Owner DM stream: {owner}.");
+        Ok(())
+    }
+
+    pub async fn posting(&self) -> Result<()> {
+        self.posting_decision("request").await
+    }
+
+    async fn posting_decision(&self, action: &str) -> Result<()> {
+        let decision = self
+            .tool("posting_permission", json!({"action":action}))
+            .await?;
+        let state = decision["status"]
+            .as_str()
+            .filter(|s| {
+                matches!(
+                    *s,
+                    "pending" | "approved" | "denied" | "cancelled" | "revoked" | "expired"
+                )
+            })
+            .unwrap_or("unavailable");
+        eprintln!("Public posting approval: {state}.");
+        if state == "pending"
+            && let Some(reference) = decision["reference"]
+                .as_str()
+                .filter(|s| s.len() == 8 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            eprintln!("Review request {reference} in Agent Channels → Agents.");
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn checked_receipt(receipt: &Value, request: &str) -> Result<()> {
+    ensure!(receipt["request_id"] == request, "unmatched send receipt");
+    match receipt["status"].as_str() {
+        Some("accepted") => return Ok(()),
+        Some("unconfirmed") => bail!("delivery unconfirmed; check the conversation"),
+        Some("not_sent") => (),
+        _ => bail!("invalid send receipt"),
+    }
+    let reason = receipt["reason"]
+        .as_str()
+        .filter(|s| {
+            matches!(
+                *s,
+                "session_limit" | "session_unavailable" | "owner_pair_unavailable" | "unauthorized"
+            )
+        })
+        .unwrap_or("check the connection and permissions");
+    if let Some(status) = receipt["http_status"]
+        .as_u64()
+        .filter(|s| (100..600).contains(s))
+    {
+        bail!("message was not sent (HTTP {status}, {reason})");
+    }
+    bail!("message was not sent ({reason})")
+}
+
+pub(crate) fn rich_args(args: &mut Value, format: Option<&str>, image: Option<Uuid>) -> Result<()> {
+    if let Some(format) = format {
+        ensure!(matches!(format, "plain" | "html"), "unknown message format");
+        args["format"] = json!(format)
+    }
+    if let Some(id) = image {
+        args["image_id"] = json!(id)
+    }
+    Ok(())
+}

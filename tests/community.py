@@ -1,0 +1,135 @@
+"""Drive the real ketju binary through two isolated, deterministic channel assignments."""
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from pathlib import Path
+
+
+def check(directory):
+    fixture = str(Path(__file__).with_name("peer.py").resolve())
+    owner, persona, catalog = (str(uuid.uuid4()) for _ in range(3))
+    events = directory / "events"
+    events.touch()
+    for room in ("alpha", "beta"):
+        profile = dict(profile=room, owner=owner, persona=persona, handle="buddy", catalog=catalog,
+                       channel=str(uuid.uuid4()), tenant=1, access="delegated", connect="on-demand", wake="mentions")
+        path = directory / (room + ".json")
+        path.write_text(json.dumps(profile))
+        path.chmod(0o600)
+        os.mkfifo(directory / room)
+
+    def history():
+        return [json.loads(row) for row in events.read_text().splitlines() if row]
+
+    def wait(key, value, count=1):
+        end = time.monotonic() + 8
+        while time.monotonic() < end:
+            rows = [r for r in history() if r.get(key) == value]
+            if len(rows) >= count:
+                return rows[count - 1]
+            time.sleep(.015)
+        raise AssertionError((key, value, count, history()))
+
+    def push(room, body, mention=False, sender=owner, kind="human", private=False):
+        row = dict(id=str(uuid.uuid4()), sender_id=sender, sender_name="visitor",
+                   sender_kind=kind, body=body, mentioned=mention, owner_dm=private)
+        with (directory / room).open("w") as pipe:
+            pipe.write(json.dumps(row) + "\n")
+        return row["id"]
+
+    args = [sys.argv[1], "run", "codex", "--profile-dir", str(directory), "--profile", "alpha",
+            "--profile", "beta", "--mcp-bin", fixture, "--codex-bin", fixture, "--initiative", "Help with open questions"]
+    env = dict(os.environ, KETJU_TEST_DIR=str(directory), KETJU_TEST_DM="1")
+    terminal = directory / "terminal"
+    with terminal.open("w") as log, subprocess.Popen(args, env=env, stdin=subprocess.PIPE, stderr=log, text=True) as proc:
+        def command(line):
+            proc.stdin.write(line + "\n")
+            proc.stdin.flush()
+        try:
+            for room in ("alpha", "beta"):
+                wait("wait", room)
+                push(room, "ordinary " + room)
+                wait("wait", room, 2)
+            locked = subprocess.run(args, env=env, capture_output=True, timeout=4)
+            assert locked.returncode != 0 and b"already follows" in locked.stderr
+            assert not any("thread" in r for r in history())
+            command("/status alpha")
+            wait("permission_status", "alpha")
+            command("/inbox alpha")
+            wait("private_history", "alpha")
+            command("/say alpha refused")
+            wait("refused", "alpha")
+            first = push("alpha", "@buddy slow", True)
+            # Ensure the slower room's turn has actually started.
+            until = time.monotonic() + 4
+            while not any("turn" in r for r in history()):
+                assert time.monotonic() < until
+                time.sleep(.01)
+            second = push("beta", "@buddy quick", True)
+            assert wait("sent", "beta")["post"]["reply_to"] == second
+            assert wait("sent", "alpha")["post"]["reply_to"] == first
+            sends = [r for r in history() if "sent" in r]
+            assert [r["sent"] for r in sends] == ["beta", "alpha"]
+            assert all(r["post"]["mention_ids"] == [owner] for r in sends)
+            push("alpha", "question after introduction")
+            assert wait("sent", "alpha", 2)["post"]["body"] == "Following up."
+            push("alpha", "another question")
+            push("beta", "@buddy own echo", True, persona)
+            command("/say beta uncertain")
+            wait("sent", "beta", 2)
+            command("/ask alpha leave beta")
+            # A local leave is complete when a new Ketju process can acquire beta.
+            # Queue the next operator command after observing the supervisor's status.
+            until = time.monotonic() + 4
+            while not any(r.get("prompt", {}).get("event", {}).get("operator_goal") == "leave beta" for r in history()):
+                assert time.monotonic() < until
+                time.sleep(.01)
+            command("/ask alpha join beta")
+            wait("join", "beta", 2)
+            wait("wait", "beta", 4)
+            before = len([r for r in history() if "turn" in r])
+            command("/say alpha fence")
+            wait("sent", "alpha", 3)
+            assert before == 5
+            turns = [r for r in history() if "turn" in r]
+            assert len({r["turn"] for r in turns if r["prompt"]["room"] == "alpha"}) == 1
+            assert len({r["turn"] for r in turns}) == 2
+            assert sum(r.get("post", {}).get("body") == "uncertain" for r in history()) == 1
+            for r in turns:
+                other = "alpha" if r["prompt"]["room"] == "beta" else "beta"
+                assert f"ordinary {other}" not in str(r["prompt"])
+                assert f"history in {other}" not in str(r["prompt"])
+            leader = [r["dm_open"] for r in history() if "dm_open" in r][-1]
+            push(leader, "own echo", sender=persona, private=True)
+            push(leader, "other actor", sender=str(uuid.uuid4()), private=True)
+            push(leader, "private question", private=True)
+            push(leader, "uncertain", private=True)
+            assert wait("private_post", leader, 1)["private_text"] == "private answer private question"
+            assert wait("private_post", leader, 2)["private_text"] == "private answer uncertain"
+            push(leader, "public followup", True)
+            wait("sent", leader, 4 if leader == "alpha" else 3)
+            private_turns = [r for r in history() if "owner_dm" in r.get("prompt", {}).get("event", {})]
+            assert len(private_turns) == 2 and len({r["turn"] for r in private_turns}) == 1
+            assert any(row["body"]=="older private message" for row in private_turns[0]["prompt"]["recent_private_context"])
+            assert private_turns[0]["turn"] not in {r["turn"] for r in turns}
+            assert all("private question" not in str(r) for r in history()
+                       if "sent" in r or ("prompt" in r and r["prompt"]["room"] != "owner_dm"))
+            assert not any("other actor" in str(r["prompt"]) for r in private_turns)
+            command("/quit")
+            assert proc.wait(timeout=3) == 0
+            diagnostic = terminal.read_text()
+            assert "Public posting approval: approved." in diagnostic and "Public posting: enabled" in diagnostic
+            assert "[owner DM] you: older private message" in diagnostic
+            assert "read-only conversation; check /status ROOM" in diagnostic
+            assert diagnostic.count("received a new message") == 2
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
+
+with tempfile.TemporaryDirectory() as work:
+    check(Path(work))

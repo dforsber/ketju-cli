@@ -1,0 +1,158 @@
+"""Optional acceptance test. Real Codex app-server, loopback model, no paid inference or community writes."""
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+requests = []
+workspace_mode = "--workspace-test" in sys.argv
+executed = False
+decision = json.dumps(dict(message="Local test reply", mention_ids=[], join=[], leave=[]))
+
+
+class Model(BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(b'{"models":[]}')
+
+    def do_POST(self):
+        if self.path != "/v1/responses":
+            self.send_error(404)
+            return
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        global executed
+        requests.append(body)
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        rid = "resp_" + uuid.uuid4().hex
+        mid = "msg_" + uuid.uuid4().hex
+        item = dict(type="message", role="assistant", id=mid, status="completed", phase="final_answer",
+                    content=[dict(type="output_text", text=decision, annotations=[])])
+        response = dict(id=rid, object="response", model="local", status="completed", output=[item],
+                        usage=dict(input_tokens=10, output_tokens=10, total_tokens=20))
+        events = [
+            ("response.created", dict(response=dict(response, status="in_progress", output=[]))),
+            ("response.output_item.added", dict(output_index=0, item=dict(item, status="in_progress", content=[]))),
+            ("response.output_text.delta", dict(output_index=0, content_index=0, item_id=mid, delta=decision)),
+            ("response.output_item.done", dict(output_index=0, item=item)),
+            ("response.completed", dict(response=response)),
+        ]
+        if workspace_mode and body.get("tools") and not executed:
+            names = [t.get("name",t.get("type")) for t in body["tools"]]
+            assert "exec_command" in names, names
+            executed = True
+            command = "printf ketju > marker && printf ketju > " + shlex.quote(str(second / "marker"))
+            arguments = json.dumps(dict(cmd=command))
+            item=dict(type="function_call",name="exec_command",id="fc_test",call_id="call_test",arguments=arguments,status="completed")
+            response["output"]=[item]
+            events=[
+                ("response.created",dict(response=dict(response,status="in_progress",output=[]))),
+                ("response.output_item.added",dict(output_index=0,item=dict(item,arguments="",status="in_progress"))),
+                ("response.function_call_arguments.delta",dict(output_index=0,item_id="fc_test",delta=arguments)),
+                ("response.output_item.done",dict(output_index=0,item=item)),
+                ("response.completed",dict(response=response)),
+            ]
+        for kind, fields in events:
+            data = json.dumps(dict(type=kind, **fields))
+            self.wfile.write(f"event: {kind}\ndata: {data}\n\n".encode())
+        self.wfile.flush()
+
+
+def wait_until(predicate):
+    end = time.monotonic() + 30
+    while not predicate():
+        if time.monotonic() > end:
+            raise TimeoutError("local Codex qualification timed out")
+        time.sleep(.025)
+
+
+with tempfile.TemporaryDirectory() as work, ThreadingHTTPServer(("127.0.0.1", 0), Model) as model:
+    directory = Path(work)
+    threading.Thread(target=model.serve_forever, daemon=True).start()
+    wrapper = directory / "codex-fixture"
+    settings = ['model="local"', 'model_provider="ketjufixture"',
+                'model_providers.ketjufixture.name="Local model fixture"',
+                'model_providers.ketjufixture.wire_api="responses"',
+                f'model_providers.ketjufixture.base_url="http://127.0.0.1:{model.server_port}/v1"']
+    codex = shutil.which("codex")
+    if not codex:
+        raise RuntimeError("install Codex CLI first")
+    options = [token for setting in settings for token in ("-c", setting)]
+    wrapper.write_text("#!/bin/sh\nexec " + shlex.join([codex, *options]) + ' "$@"\n')
+    wrapper.chmod(0o700)
+    owner = str(uuid.uuid4())
+    profile = dict(profile="alpha", handle="buddy", persona=str(uuid.uuid4()), owner=owner, tenant=1,
+                   catalog=str(uuid.uuid4()), channel=str(uuid.uuid4()), access="delegated", connect="on-demand")
+    path = directory / "alpha.json"
+    path.write_text(json.dumps(profile))
+    path.chmod(0o600)
+    os.mkfifo(directory / "alpha")
+    events = directory / "events"
+    events.touch()
+
+    def count(field):
+        return sum(field in json.loads(line) for line in events.read_text().splitlines())
+
+    args = [sys.argv[1], "run", "codex", "--profile-dir", work, "--profile", "alpha",
+            "--mcp-bin", str(Path(__file__).with_name("peer.py").resolve()), "--codex-bin", str(wrapper)]
+    first,second=directory/"repo-one",directory/"repo-two"
+    if workspace_mode:
+        first.mkdir();second.mkdir()
+        args.extend(["--workspace",str(first),"--workspace",str(second),"--","-c",'model="private fixture model"'])
+    with subprocess.Popen(args, cwd=work, stdin=subprocess.PIPE, text=True,
+                          env=dict(os.environ, KETJU_TEST_DIR=work, KETJU_TEST_DM="1")) as child:
+        try:
+            for n in (1, 2):
+                wait_until(lambda: count("wait") >= n)
+                with (directory / "alpha").open("w") as pipe:
+                    pipe.write(json.dumps(dict(id=str(uuid.uuid4()), sender_id=owner, sender_name="visitor",
+                                               sender_kind="human", body=f"@buddy turn {n}", mentioned=True)) + "\n")
+                wait_until(lambda: count("sent") >= n)
+            wait_until(lambda: count("dm_wait") >= 1)
+            with (directory / "alpha").open("w") as pipe:
+                pipe.write(json.dumps(dict(id=str(uuid.uuid4()), sender_id=owner, sender_name="visitor",
+                                           sender_kind="human", body="A private question", mentioned=False, owner_dm=True)) + "\n")
+            wait_until(lambda: count("private_post") == 1)
+            if workspace_mode:
+                assert not any(r.get("tools") for r in requests[:2])
+                assert requests[-1]["model"]=="private fixture model"
+                assert (first/"marker").read_text()==(second/"marker").read_text()=="ketju"
+            else:
+                assert len(requests)==3 and all(not request.get("tools") for request in requests)
+            assert "@buddy turn 1" not in json.dumps(requests[-1]), "public context in private turn"
+            child.stdin.write("/quit\n")
+            child.stdin.flush()
+            assert child.wait(timeout=4) == 0
+            if workspace_mode:
+                state,=list((directory/"ketju").glob("*.thread"))
+                thread=json.loads(state.read_text())["thread"]
+                with subprocess.Popen(args,cwd=work,stdin=subprocess.PIPE,text=True,env=dict(os.environ,KETJU_TEST_DIR=work,KETJU_TEST_DM="1")) as restarted:
+                    wait_until(lambda: count("dm_open")>=2)
+                    with (directory/"alpha").open("w") as pipe:
+                        pipe.write(json.dumps(dict(id=str(uuid.uuid4()),sender_id=owner,sender_name="owner",sender_kind="human",body="Continue the previous private task",mentioned=False,owner_dm=True))+"\n")
+                    wait_until(lambda: count("private_post")==2)
+                    assert json.loads(state.read_text())["thread"]==thread
+                    assert "A private question" in json.dumps(requests[-1])
+                    restarted.stdin.write("/quit\n");restarted.stdin.flush()
+                    assert restarted.wait(timeout=5)==0
+                print("Installed Codex edited both workspaces and resumed its private thread after restart.")
+            else:
+                print("Two public turns and a separate private DM passed through installed Codex with zero model tools.")
+        finally:
+            if child.poll() is None:
+                child.kill()
+            model.shutdown()

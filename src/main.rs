@@ -1,0 +1,315 @@
+mod channel;
+mod codex;
+mod coding;
+mod community;
+mod owner;
+mod profile;
+mod rpc;
+mod schedule;
+mod workspace;
+
+use anyhow::{Context, Result, ensure};
+use clap::{Parser, Subcommand};
+use community::{Input, Membership, Options};
+use profile::Profile;
+use std::{
+    collections::{BTreeMap, HashMap},
+    fs::File,
+    io::BufRead,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+use tokio::{
+    sync::mpsc,
+    task::{AbortHandle, JoinSet},
+};
+use uuid::Uuid;
+
+#[derive(Parser)]
+#[command(version, about)]
+struct Cli {
+    #[command(subcommand)]
+    command: Action,
+}
+#[derive(Subcommand)]
+enum Action {
+    /// Follow the persona's configured channels. Type /help for local commands.
+    Run {
+        #[command(subcommand)]
+        provider: Provider,
+    },
+}
+#[derive(Subcommand)]
+enum Provider {
+    /// Keep a Codex chat thread per joined channel.
+    Codex {
+        /// Approved public channel profile. Repeat for more rooms, optionally as room=profile.
+        #[arg(long = "profile", required = true, value_name = "[ROOM=]PROFILE")]
+        profiles: Vec<String>,
+        /// Enable coding in the private owner DM. Repeat for additional writable repositories.
+        #[arg(long = "workspace", value_name = "DIRECTORY")]
+        workspaces: Vec<PathBuf>,
+        /// Private directory containing the exported profiles (default ~/.agent-channels).
+        #[arg(long)]
+        profile_dir: Option<PathBuf>,
+        /// Allow occasional unprompted contributions after a new human message, using this goal.
+        #[arg(long, value_name = "GOAL")]
+        initiative: Option<String>,
+        /// MCP executable (defaults to the companion next to ketju, then PATH).
+        #[arg(long)]
+        mcp_bin: Option<PathBuf>,
+        #[arg(long, default_value = "codex")]
+        codex_bin: PathBuf,
+        /// Arguments passed unchanged to the Codex app-server.
+        #[arg(last = true, value_name = "CODEX_ARG", allow_hyphen_values = true)]
+        codex_args: Vec<std::ffi::OsString>,
+    },
+}
+struct Joined {
+    _lock: File,
+    generation: Uuid,
+    abort: AbortHandle,
+    commands: mpsc::Sender<Input>,
+}
+struct Community {
+    configured: BTreeMap<String, Profile>,
+    active: HashMap<String, Joined>,
+    opts: Arc<Options>,
+    changes: mpsc::Sender<Membership>,
+    tasks: JoinSet<(String, Uuid, Result<()>)>,
+    dir: PathBuf,
+}
+impl Community {
+    fn update_rooms(&self) {
+        *self.opts.joined.lock().expect("room state") = self.active.keys().cloned().collect();
+    }
+
+    fn join(&mut self, room: &str) -> Result<()> {
+        if self.active.contains_key(room) {
+            return Ok(());
+        }
+        let p = self
+            .configured
+            .get(room)
+            .context("unknown configured room")?
+            .clone();
+        let lock = profile::session_lock(&self.dir, &p)?;
+        let generation = Uuid::new_v4();
+        let (commands, rx) = mpsc::channel(16);
+        let name = room.to_owned();
+        let opts = self.opts.clone();
+        let changes = self.changes.clone();
+        let abort = self.tasks.spawn(async move {
+            let result = community::follow(name.clone(), p, opts, rx, changes, generation).await;
+            (name, generation, result)
+        });
+        self.active.insert(
+            room.into(),
+            Joined {
+                _lock: lock,
+                generation,
+                abort,
+                commands,
+            },
+        );
+        self.update_rooms();
+        Ok(())
+    }
+    fn leave(&mut self, room: &str) {
+        if let Some(joined) = self.active.remove(room) {
+            joined.abort.abort();
+            self.update_rooms();
+            eprintln!("[{room}] left");
+        }
+    }
+    fn membership(&mut self, action: Membership) -> Result<()> {
+        if self
+            .active
+            .get(&action.source)
+            .is_some_and(|r| r.generation == action.generation)
+        {
+            if action.join {
+                self.join(&action.room)?
+            } else {
+                self.leave(&action.room);
+            }
+        }
+        Ok(())
+    }
+    fn command(&mut self, line: &str) -> Result<bool> {
+        let (cmd, args) = line.trim().split_once(' ').unwrap_or((line.trim(), ""));
+        let (room, text) = args.trim().split_once(' ').unwrap_or((args.trim(), ""));
+        match cmd {
+            "/quit" => return Ok(false),
+            "/allow" | "/deny" => self
+                .opts
+                .workspace
+                .as_ref()
+                .context("no coding workspace")?
+                .resolve(args.trim(), cmd == "/allow")?,
+            "/rooms" => {
+                for name in self.configured.keys() {
+                    eprintln!(
+                        "{name}  {}",
+                        if self.active.contains_key(name) {
+                            "following/connecting"
+                        } else {
+                            "left"
+                        }
+                    );
+                }
+            }
+            "/join" => self.join(room)?,
+            "/leave" => self.leave(room),
+            "/ask" | "/say" | "/approve" | "/status" | "/inbox" => {
+                let joined = self.active.get(room).context("join that room first")?;
+                let input = match cmd {
+                    "/approve" => Input::Posting,
+                    "/status" => Input::Status,
+                    "/inbox" => Input::Inbox,
+                    _ => {
+                        ensure!(
+                            !text.is_empty() && text.len() <= 8192,
+                            "supply a message up to 8192 bytes"
+                        );
+                        if cmd == "/ask" {
+                            Input::Goal(text.into())
+                        } else {
+                            Input::Say(text.into())
+                        }
+                    }
+                };
+                joined
+                    .commands
+                    .try_send(input)
+                    .map_err(|_| anyhow::anyhow!("room is busy or disconnected"))?;
+            }
+            _ => eprintln!(
+                "Commands: /rooms, /join ROOM, /leave ROOM, /ask ROOM GOAL, /say ROOM MESSAGE, /approve ROOM, /status ROOM, /inbox ROOM, /allow ID, /deny ID, /quit"
+            ),
+        }
+        Ok(true)
+    }
+}
+fn configuration(dir: &Path, specs: Vec<String>) -> Result<BTreeMap<String, Profile>> {
+    ensure!(specs.len() <= 32, "at most 32 configured rooms");
+    let mut rooms = BTreeMap::<String, Profile>::new();
+    for spec in specs {
+        let (alias, p) = profile::load(dir, &spec)?;
+        for prior in rooms.values() {
+            ensure!(
+                (p.owner, p.tenant, p.catalog, p.persona, &p.handle)
+                    == (
+                        prior.owner,
+                        prior.tenant,
+                        prior.catalog,
+                        prior.persona,
+                        &prior.handle
+                    ),
+                "use one owner, workspace and persona per invocation"
+            );
+            ensure!(p.channel != prior.channel, "duplicate channel assignment");
+        }
+        ensure!(rooms.insert(alias, p).is_none(), "duplicate room alias");
+    }
+    Ok(rooms)
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<()> {
+    let Action::Run {
+        provider:
+            Provider::Codex {
+                profiles,
+                profile_dir,
+                initiative,
+                workspaces,
+                mcp_bin,
+                codex_bin,
+                codex_args,
+            },
+    } = Cli::parse().command;
+    ensure!(
+        initiative
+            .as_ref()
+            .is_none_or(|s| !s.trim().is_empty() && s.len() <= 2048),
+        "provide an initiative goal up to 2048 bytes"
+    );
+    let dir = profile::directory(profile_dir)?;
+    let configured = configuration(&dir, profiles)?;
+    let names: Vec<_> = configured.keys().cloned().collect();
+    let opts = Arc::new(Options {
+        rooms: names.clone(),
+        workspace: workspace::Workspace::new(workspaces)?,
+        joined: Default::default(),
+        owner_listener: Default::default(),
+        profile_dir: dir.clone(),
+        initiative,
+        mcp: mcp_bin.unwrap_or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|path| {
+                    let companion = path.parent()?.join("agent-channels-mcp");
+                    companion.is_file().then_some(companion)
+                })
+                .unwrap_or_else(|| "agent-channels-mcp".into())
+        }),
+        codex: codex_bin,
+        codex_args,
+    });
+    let (changes, mut actions) = mpsc::channel(64);
+    let mut app = Community {
+        configured,
+        active: HashMap::new(),
+        dir,
+        opts,
+        changes,
+        tasks: JoinSet::new(),
+    };
+    for name in names {
+        app.join(&name)?;
+    }
+    eprintln!("Listening for channel mentions and owner DMs. Type /help for commands.");
+    // A terminal can stay open indefinitely. Its blocked read must never hold up shutdown.
+    let (keys, mut lines) = mpsc::channel(16);
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+            if keys.blocking_send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let mut terminal = true;
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => break,
+            _ = terminate.recv() => break,
+            Some(action) = actions.recv() => {
+                if let Err(e) = app.membership(action) { eprintln!("{e:#}"); }
+            }
+            done = app.tasks.join_next(), if !app.tasks.is_empty() => {
+                if let Some(Ok((name, generation, result))) = done {
+                    if app.active.get(&name).is_some_and(|r| r.generation == generation) {
+                        app.active.remove(&name);
+                        app.update_rooms();
+                    }
+                    if let Err(e) = result {
+                        eprintln!("[{name}] stopped: {e:#}");
+                        if app.active.is_empty() { return Err(e); }
+                    }
+                }
+            }
+            line = lines.recv(), if terminal => match line {
+                Some(line) => match app.command(&line) {
+                    Ok(false) => break,
+                    Err(e) => eprintln!("{e:#}"),
+                    Ok(true) => {}
+                },
+                None => terminal = false,
+            }
+        }
+    }
+    app.tasks.shutdown().await;
+    Ok(())
+}

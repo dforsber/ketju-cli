@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+"""Stdio fixtures for the public room connector and the streaming Codex provider."""
+import json
+import os
+import selectors
+import sys
+import time
+import uuid
+from pathlib import Path
+
+directory = Path(os.environ["KETJU_TEST_DIR"])
+
+
+def record(**data):
+    with (directory / "events").open("a") as sink:
+        sink.write(json.dumps(data) + "\n")
+
+
+def output(obj):
+    print(json.dumps(obj), flush=True)
+
+
+def mcp(path):
+    profile = json.loads(Path(path).read_text())
+    room, channel = profile["profile"], profile["channel"]
+    record(join=room)
+    sel = selectors.DefaultSelector()
+    sel.register(sys.stdin, selectors.EVENT_READ)
+    pipe = os.fdopen(os.open(directory / room, os.O_RDWR), "r")
+    sel.register(pipe, selectors.EVENT_READ)
+    can_send = False
+    arrived = []
+    waiter = None
+    private_rows, private_queue, private_waiter = [], [], None
+    dm = str(uuid.uuid5(uuid.NAMESPACE_URL, profile["persona"]))
+    supports_dm = os.environ.get("KETJU_TEST_DM") == "1"
+
+
+    def reply(rid, **data):
+        output(dict(jsonrpc="2.0", id=rid, result=data))
+
+    def frames():
+        buffers = {pipe: b"", sys.stdin: b""}
+        while True:
+            for key, _ in sel.select():
+                source = key.fileobj
+                data = os.read(source.fileno(), 65536)
+                if not data:
+                    return
+                *lines, buffers[source] = (buffers[source] + data).split(b"\n")
+                for line in lines:
+                    yield source, json.loads(line)
+
+    for source, msg in frames():
+        if source is pipe:
+            if msg.pop("owner_dm", False):
+                private_rows.append(msg)
+                private_queue.append(msg)
+            else:
+                arrived.append(msg)
+        elif "id" in msg:
+            method, rid = msg["method"], msg["id"]
+            if method == "initialize":
+                caps = {"ai.ketju/channel-activity": {}, "ai.ketju/owner-activity": {}}
+                stamp = directory / "old-host"
+                if stamp.exists():
+                    del caps["ai.ketju/owner-activity"]
+                    if stamp.read_text() == "once":
+                        stamp.unlink()
+                    record(legacy=room)
+                reply(rid, protocolVersion="2025-11-25", capabilities={"experimental": caps})
+            elif method == "tools/list":
+                reply(rid, tools=[{"name":"next_channel_activity"},{"name":"posting_permission"}] + ([{"name":"open_owner_activity"}] if supports_dm else []))
+            else:
+                name = msg["params"]["name"]
+                args = msg["params"]["arguments"]
+                if name == "next_channel_activity":
+                    assert waiter is None
+                    waiter = rid
+                    record(wait=room)
+                elif name == "next_owner_activity":
+                    assert private_waiter is None
+                    private_waiter = rid
+                    record(dm_wait=room)
+                else:
+                    if name == "open_owner_activity":
+                        data = dict(role="owner", channel_id=dm, owner_id=profile["owner"], persona_id=profile["persona"], can_reply=True)
+                        record(dm_open=room)
+                    elif name == "send_owner_dm":
+                        record(private_post=room, private_text=args["body"], at=time.time())
+                        status = "unconfirmed" if "uncertain" in args["body"] else "accepted"
+                        data = dict(receipt=dict(request_id=args["request_id"], status=status))
+                    elif name == "connect_agent":
+                        record(admission=room)
+                        data = dict(state="attached", profile=room, handle=profile["handle"])
+                    elif name == "list_conversations":
+                        data = dict(agent=dict(actor_id=profile["persona"]), conversations=[dict(id=channel, kind="channel", ready=True, can_send=can_send)])
+                        if supports_dm:
+                            data["conversations"].append(dict(id=dm, kind="direct", role="owner", ready=True, history_status="ready"))
+                    elif name == "posting_permission":
+                        assert args["action"] == "status", "a status check must never request approval"
+                        can_send = True
+                        record(permission_status=room)
+                        data = dict(status="approved")
+                    elif name == "read_messages":
+                        if args["channel_id"] == dm:
+                            reply(rid, structuredContent=dict(messages=private_rows))
+                            continue
+                        if room == "beta":
+                            # Delay history indefinitely. Live turns must keep flowing.
+                            continue
+                        data = dict(messages=[dict(id=str(uuid.uuid4()), sender_id=profile["owner"], body=f"@buddy old history in {room}")])
+                    elif name == "read_channel_history":
+                        assert args["channel_id"] == dm
+                        data = dict(channel_id=dm, messages=[dict(id=str(uuid.uuid4()), sender_id=profile["owner"], body="older private message")])
+                        record(private_history=room)
+                    elif name == "send_messages":
+                        assert args["channel_id"] == channel
+                        post, = args["messages"]
+                        if post["body"] == "refused":
+                            record(refused=room)
+                            reply(rid, isError=True, content=[dict(type="text",text="Read-only conversation.")])
+                            continue
+                        record(sent=room, post=post)
+                        status = "unconfirmed" if post["body"] == "uncertain" else "accepted"
+                        data = dict(receipts=[dict(request_id=post["request_id"], status=status)])
+                    else:
+                        raise ValueError(name)
+                    reply(rid, structuredContent=data)
+        if private_waiter is not None and private_queue:
+            reply(private_waiter, structuredContent=dict(channel_id=dm, messages=private_queue, dropped=0))
+            private_queue, private_waiter = [], None
+        if waiter is not None and arrived:
+            reply(waiter, structuredContent=dict(channel_id=channel, messages=arrived, dropped=0))
+            arrived, waiter = [], None
+
+
+def model():
+    thread = str(uuid.uuid4())
+    for line in sys.stdin:
+        msg = json.loads(line)
+        if "id" not in msg:
+            continue
+        method, p, rid = msg["method"], msg["params"], msg["id"]
+        if method == "initialize":
+            output(dict(id=rid, result={}))
+        elif method == "thread/start":
+            assert p["isolatedDynamicTools"] and p["dynamicTools"] == [] and p["approvalPolicy"] == "never"
+            record(thread=thread)
+            output(dict(id=rid, result=dict(thread=dict(id=thread), isolatedDynamicTools=True)))
+        elif method == "turn/start":
+            assert p["threadId"] == thread
+            turn = str(uuid.uuid4())
+            data = json.loads(p["input"][0]["text"])
+            event = data["event"]
+            record(turn=thread, prompt=data)
+            output(dict(id=rid, result=dict(turn=dict(id=turn))))
+            decision = dict(message=None, mention_ids=[], join=[], leave=[])
+            if "owner_dm" in event:
+                if event["owner_dm"]["body"] == "schedule ten":
+                    decision.update(schedule=dict(delay_seconds=0,interval_seconds=5,messages=[f"haiku {n+1}" for n in range(10)]))
+                else:
+                    decision.update(message="private answer " + event["owner_dm"]["body"], leave=["alpha"], join=["beta"])
+            elif "mention" in event:
+                row = event["mention"]
+                if row["body"].endswith("slow"):
+                    time.sleep(0.6)
+                decision.update(message="Hi @visitor, " + row["body"], mention_ids=[row["sender_id"]])
+            elif "initiative" in event:
+                decision["message"] = "Following up."
+            elif "operator_goal" in event:
+                action, room = event["operator_goal"].split()
+                decision[action] = [room]
+            output(dict(method="item/completed", params=dict(threadId=thread, turnId=turn, item=dict(type="agentMessage", phase="final_answer", text=json.dumps(decision)))))
+            output(dict(method="turn/completed", params=dict(threadId=thread, turn=dict(id=turn, status="completed"))))
+        else:
+            raise ValueError(method)
+
+
+if sys.argv[1] == "app-server":
+    model()
+else:
+    mcp(sys.argv[1])
