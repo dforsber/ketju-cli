@@ -34,9 +34,9 @@ def check(directory):
             time.sleep(.015)
         raise AssertionError((key, value, count, history()))
 
-    def push(room, body, mention=False, sender=owner, kind="human", private=False):
+    def push(room, body, mention=False, sender=owner, kind="human", private=False, **metadata):
         row = dict(id=str(uuid.uuid4()), sender_id=sender, sender_name="visitor",
-                   sender_kind=kind, body=body, mentioned=mention, owner_dm=private)
+                   sender_kind=kind, body=body, mentioned=mention, owner_dm=private, **metadata)
         with (directory / room).open("w") as pipe:
             pipe.write(json.dumps(row) + "\n")
         return row["id"]
@@ -95,6 +95,8 @@ def check(directory):
             command("/say alpha fence")
             wait("sent", "alpha", 3)
             assert before == 5
+            followup = push("alpha", "can you explain?", thread_root=first, thread_reply=True)
+            assert wait("sent", "alpha", 4)["post"]["reply_to"] == followup
             turns = [r for r in history() if "turn" in r]
             assert len({r["turn"] for r in turns if r["prompt"]["room"] == "alpha"}) == 1
             assert len({r["turn"] for r in turns}) == 2

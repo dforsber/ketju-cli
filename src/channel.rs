@@ -18,6 +18,10 @@ pub struct Arrival {
     pub sender_kind: String,
     pub body: String,
     pub mentioned: bool,
+    #[serde(default)]
+    pub thread_root: Option<Uuid>,
+    #[serde(default)]
+    pub thread_reply: bool,
 }
 pub struct Channel {
     peer: Peer,
@@ -49,7 +53,8 @@ impl Channel {
         Ok((
             peer,
             caps["ai.ketju/channel-activity"].is_object()
-                && caps["ai.ketju/owner-activity"].is_object(),
+                && caps["ai.ketju/owner-activity"].is_object()
+                && caps["ai.ketju/thread-replies"].is_object(),
         ))
     }
 
@@ -69,7 +74,7 @@ impl Channel {
             let (fresh, current) = Self::handshake(bin, &path).await?;
             ensure!(
                 current,
-                "the running MCP host still lacks owner DM support. Close clients using the old connector and relaunch with the updated companion."
+                "the running MCP host does not support the required channel, thread and owner DM feeds. Close clients using the old connector and relaunch with the updated companion."
             );
             peer = fresh;
         }
@@ -229,7 +234,7 @@ impl Channel {
             .map(|m| {
                 json!({
                     "id": m["id"], "sender_id": m["sender_id"],
-                    "images":m["images"], "body": m["body"].as_str().unwrap_or("").chars().take(2000).collect::<String>()
+                    "thread_root": m["thread_root"], "images":m["images"], "body": m["body"].as_str().unwrap_or("").chars().take(2000).collect::<String>()
                 })
             })
             .collect())

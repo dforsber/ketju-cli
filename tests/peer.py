@@ -61,7 +61,7 @@ def mcp(path):
         elif "id" in msg:
             method, rid = msg["method"], msg["id"]
             if method == "initialize":
-                caps = {"ai.ketju/channel-activity": {}, "ai.ketju/owner-activity": {}}
+                caps = {"ai.ketju/channel-activity": {}, "ai.ketju/owner-activity": {}, "ai.ketju/thread-replies": {}}
                 stamp = directory / "old-host"
                 if stamp.exists():
                     del caps["ai.ketju/owner-activity"]
@@ -145,7 +145,7 @@ def model():
         if method == "initialize":
             output(dict(id=rid, result={}))
         elif method == "thread/start":
-            assert p["isolatedDynamicTools"] and p["dynamicTools"] == [] and p["approvalPolicy"] == "never"
+            assert p["isolatedDynamicTools"] and [t["name"] for t in p["dynamicTools"]] in ([], ["read_channel_context"]) and p["approvalPolicy"] == "never"
             record(thread=thread)
             output(dict(id=rid, result=dict(thread=dict(id=thread), isolatedDynamicTools=True)))
         elif method == "turn/start":
@@ -166,6 +166,8 @@ def model():
                 if row["body"].endswith("slow"):
                     time.sleep(0.6)
                 decision.update(message="Hi @visitor, " + row["body"], mention_ids=[row["sender_id"]])
+            elif "thread_reply" in event:
+                decision["message"] = "Thread follow-up."
             elif "initiative" in event:
                 decision["message"] = "Following up."
             elif "operator_goal" in event:

@@ -39,7 +39,7 @@ def check(mode):
                     assert proc.returncode == 0
                 else:
                     _, log = proc.communicate(timeout=30)
-                    assert proc.returncode != 0 and "still lacks owner DM support" in log
+                    assert proc.returncode != 0 and "does not support the required channel, thread and owner DM feeds" in log
                 calls = [json.loads(s) for s in events.read_text().splitlines()]
                 assert sum("legacy" in r for r in calls) == (1 if mode == "once" else 2)
                 assert sum("admission" in r for r in calls) == (1 if mode == "once" else 0)

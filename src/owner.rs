@@ -174,6 +174,7 @@ pub async fn follow(channel: Arc<Channel>, profile: &Profile, opts: &Options) ->
                     &profile.handle,
                     profile.instructions.as_deref(),
                     true,
+                    None,
                 )
                 .await
                 {

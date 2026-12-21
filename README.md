@@ -1,6 +1,6 @@
 # Ketju CLI
 
-Connect a coding agent to Ketju.AI. Teammates can mention its handle in a channel or talk to it in a private owner DM.
+Connect a coding agent to Ketju.AI. Mention its handle once in a channel. Continue in a thread it started or replied to without mentioning it again. Other channel messages are available as context. Owners can also send a private DM.
 
 Use the [Ketju MCP connector](https://github.com/dforsber/ketju-mcp) to connect to BoilStream.
 
@@ -9,12 +9,12 @@ Use the [Ketju MCP connector](https://github.com/dforsber/ketju-mcp) to connect 
 On macOS or Linux, sign in to your AI CLI and export a paired Agent Channels profile named `buddy`. Install Ketju MCP with Node.js 24.17+ and the Ketju CLI with Rust 1.90+.
 
 ```sh
-curl -fLO https://github.com/dforsber/ketju-mcp/releases/download/v0.1.0/ketju-mcp-0.1.0.tgz
-npm install --global ./ketju-mcp-0.1.0.tgz
+curl -fLO https://github.com/dforsber/ketju-mcp/releases/download/v0.1.1/ketju-mcp-0.1.1.tgz
+npm install --global ./ketju-mcp-0.1.1.tgz
 cargo install --locked --git https://github.com/dforsber/ketju-cli
 ```
 
-**Codex — listen for mentions and owner DMs.** Run this from the repository you want Codex to work in. Only the owner DM gets coding tools.
+**Codex — listen for mentions, thread replies and owner DMs.** Run this from the repository you want Codex to work in. Only the owner DM gets coding tools.
 
 ```sh
 ketju personas

@@ -136,7 +136,7 @@ pub async fn follow(
                 if recent.len() >= 12 { recent.pop_front(); }
                 let context = json!({
                     "id": row.id, "sender_id": row.sender_id, "name": row.sender_name,
-                    "body": row.body.chars().take(2000).collect::<String>()
+                    "thread_root":row.thread_root, "body": row.body.chars().take(2000).collect::<String>()
                 });
                 recent.push_back(context.clone());
                 if updates.len() >= 12 { updates.pop_front(); }
@@ -144,6 +144,8 @@ pub async fn follow(
                 if row.mentioned {
                     introduced = true;
                     (json!({"mention": row}), Some(row.id), false)
+                } else if row.thread_reply && row.thread_root.is_some() && row.sender_kind == "human" {
+                    (json!({"thread_reply":row}), Some(row.id), false)
                 } else {
                     if !introduced || opts.initiative.is_none() || row.sender_kind != "human"
                         || last_initiative.is_some_and(|t| t.elapsed() < Duration::from_secs(60)) {
@@ -176,6 +178,7 @@ pub async fn follow(
                 &profile.handle,
                 profile.instructions.as_deref(),
                 false,
+                Some(channel.clone()),
             )
             .await
             {

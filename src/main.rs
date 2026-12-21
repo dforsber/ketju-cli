@@ -293,7 +293,9 @@ async fn main() -> Result<()> {
     for name in names {
         app.join(&name)?;
     }
-    eprintln!("Listening for channel mentions and owner DMs. Type /help for commands.");
+    eprintln!(
+        "Listening for channel mentions, thread replies and owner DMs. Type /help for commands."
+    );
     // A terminal can stay open indefinitely. Its blocked read must never hold up shutdown.
     let (keys, mut lines) = mpsc::channel(16);
     std::thread::spawn(move || {

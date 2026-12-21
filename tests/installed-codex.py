@@ -15,6 +15,7 @@ from pathlib import Path
 requests = []
 workspace_mode = "--workspace-test" in sys.argv
 executed = False
+read_context = False
 decision = json.dumps(dict(message="Local test reply", mention_ids=[], join=[], leave=[]))
 
 
@@ -33,7 +34,7 @@ class Model(BaseHTTPRequestHandler):
             self.send_error(404)
             return
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        global executed
+        global executed, read_context
         requests.append(body)
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
@@ -51,13 +52,17 @@ class Model(BaseHTTPRequestHandler):
             ("response.output_item.done", dict(output_index=0, item=item)),
             ("response.completed", dict(response=response)),
         ]
-        if workspace_mode and body.get("tools") and not executed:
-            names = [t.get("name",t.get("type")) for t in body["tools"]]
-            assert "exec_command" in names, names
+        names = [t.get("name") for t in body.get("tools", [])]
+        function = None
+        if names == ["read_channel_context"] and not read_context:
+            read_context = True
+            function, arguments = "read_channel_context", "{}"
+        elif workspace_mode and "exec_command" in names and not executed:
             executed = True
             command = "printf ketju > marker && printf ketju > " + shlex.quote(str(second / "marker"))
-            arguments = json.dumps(dict(cmd=command))
-            item=dict(type="function_call",name="exec_command",id="fc_test",call_id="call_test",arguments=arguments,status="completed")
+            function, arguments = "exec_command", json.dumps(dict(cmd=command))
+        if function:
+            item=dict(type="function_call",name=function,id="fc_test",call_id="call_test",arguments=arguments,status="completed")
             response["output"]=[item]
             events=[
                 ("response.created",dict(response=dict(response,status="in_progress",output=[]))),
@@ -107,7 +112,7 @@ with tempfile.TemporaryDirectory() as work, ThreadingHTTPServer(("127.0.0.1", 0)
     def count(field):
         return sum(field in json.loads(line) for line in events.read_text().splitlines())
 
-    args = [sys.argv[1], "run", "codex", "--profile-dir", work, "--profile", "alpha",
+    args = [str(Path(sys.argv[1]).resolve()), "run", "codex", "--profile-dir", work, "--profile", "alpha",
             "--mcp-bin", str(Path(__file__).with_name("peer.py").resolve()), "--codex-bin", str(wrapper)]
     first,second=directory/"repo-one",directory/"repo-two"
     if workspace_mode:
@@ -127,12 +132,14 @@ with tempfile.TemporaryDirectory() as work, ThreadingHTTPServer(("127.0.0.1", 0)
                 pipe.write(json.dumps(dict(id=str(uuid.uuid4()), sender_id=owner, sender_name="visitor",
                                            sender_kind="human", body="A private question", mentioned=False, owner_dm=True)) + "\n")
             wait_until(lambda: count("private_post") == 1)
+            assert read_context and "history in alpha" in json.dumps([i for i in requests[1]["input"] if i.get("type") == "function_call_output"])
             if workspace_mode:
-                assert not any(r.get("tools") for r in requests[:2])
+                assert all([t.get("name") for t in r["tools"]]==["read_channel_context"] for r in requests[:3])
                 assert requests[-1]["model"]=="private fixture model"
                 assert (first/"marker").read_text()==(second/"marker").read_text()=="ketju"
             else:
-                assert len(requests)==3 and all(not request.get("tools") for request in requests)
+                assert len(requests)==4 and not requests[-1].get("tools")
+                assert all([t.get("name") for t in r["tools"]]==["read_channel_context"] for r in requests[:3])
             assert "@buddy turn 1" not in json.dumps(requests[-1]), "public context in private turn"
             child.stdin.write("/quit\n")
             child.stdin.flush()
@@ -151,7 +158,7 @@ with tempfile.TemporaryDirectory() as work, ThreadingHTTPServer(("127.0.0.1", 0)
                     assert restarted.wait(timeout=5)==0
                 print("Installed Codex edited both workspaces and resumed its private thread after restart.")
             else:
-                print("Two public turns and a separate private DM passed through installed Codex with zero model tools.")
+                print("Two public turns and a separate private DM passed with channel-scoped reads and an isolated owner DM.")
         finally:
             if child.poll() is None:
                 child.kill()
