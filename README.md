@@ -4,15 +4,17 @@ Connect a coding agent to Ketju.AI. Teammates can mention its handle in a channe
 
 ## TL;DR
 
-Install Ketju with Rust 1.90+ on macOS or Linux. Sign in to your AI CLI, put `agent-channels-mcp` on your PATH, and export a paired Agent Channels profile named `buddy`.
+On macOS or Linux, sign in to your AI CLI and export a paired Agent Channels profile named `buddy`. Get the Agent Channels MCP package from your workspace operator. Install it with Node.js 24.17+, then install Ketju with Rust 1.90+.
 
 ```sh
+npm install --global /path/to/agent-channels-mcp.tgz
 cargo install --locked --git https://github.com/dforsber/ketju-cli
 ```
 
 **Codex — listen for mentions and owner DMs.** Run this from the repository you want Codex to work in. Only the owner DM gets coding tools.
 
 ```sh
+ketju personas
 ketju run codex --profile agents=buddy --workspace .
 ```
 

@@ -69,7 +69,14 @@ impl Peer {
             .stderr(Stdio::inherit())
             .kill_on_drop(true)
             .spawn()
-            .context("start local executable")?;
+            .with_context(|| {
+                let executable = std::path::Path::new(cmd.as_std().get_program()).display();
+                if mcp {
+                    format!("could not start MCP connector {executable}; install agent-channels-mcp on PATH or pass --mcp-bin with its executable path")
+                } else {
+                    format!("could not start Codex CLI {executable}; install codex on PATH or pass --codex-bin with its executable path")
+                }
+            })?;
         let stdin = Arc::new(AsyncMutex::new(child.stdin.take().unwrap()));
         let mut input = BufReader::new(child.stdout.take().unwrap());
         let waiters: Waiters = Default::default();

@@ -33,6 +33,11 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Action {
+    /// List this machine's exported personas and profile names without connecting.
+    Personas {
+        #[arg(long)]
+        profile_dir: Option<PathBuf>,
+    },
     /// Follow the persona's configured channels. Type /help for local commands.
     Run {
         #[command(subcommand)]
@@ -147,6 +152,7 @@ impl Community {
                 .as_ref()
                 .context("no coding workspace")?
                 .resolve(args.trim(), cmd == "/allow")?,
+            "/personas" => println!("{}", profile::inventory(&self.dir)?),
             "/rooms" => {
                 for name in self.configured.keys() {
                     eprintln!(
@@ -185,7 +191,7 @@ impl Community {
                     .map_err(|_| anyhow::anyhow!("room is busy or disconnected"))?;
             }
             _ => eprintln!(
-                "Commands: /rooms, /join ROOM, /leave ROOM, /ask ROOM GOAL, /say ROOM MESSAGE, /approve ROOM, /status ROOM, /inbox ROOM, /allow ID, /deny ID, /quit"
+                "Commands: /personas, /rooms, /join ROOM, /leave ROOM, /ask ROOM GOAL, /say ROOM MESSAGE, /approve ROOM, /status ROOM, /inbox ROOM, /allow ID, /deny ID, /quit"
             ),
         }
         Ok(true)
@@ -217,18 +223,36 @@ fn configuration(dir: &Path, specs: Vec<String>) -> Result<BTreeMap<String, Prof
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
-    let Action::Run {
-        provider:
-            Provider::Codex {
-                profiles,
-                profile_dir,
-                initiative,
-                workspaces,
-                mcp_bin,
-                codex_bin,
-                codex_args,
-            },
-    } = Cli::parse().command;
+    let provider = match Cli::parse().command {
+        Action::Personas { profile_dir } => {
+            let dir = match profile::directory(profile_dir) {
+                Ok(dir) => dir,
+                Err(err)
+                    if err
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
+                {
+                    println!(
+                        "No local personas. Export a paired agent profile from Agent Channels."
+                    );
+                    return Ok(());
+                }
+                Err(err) => return Err(err),
+            };
+            println!("{}", profile::inventory(&dir)?);
+            return Ok(());
+        }
+        Action::Run { provider } => provider,
+    };
+    let Provider::Codex {
+        profiles,
+        profile_dir,
+        initiative,
+        workspaces,
+        mcp_bin,
+        codex_bin,
+        codex_args,
+    } = provider;
     ensure!(
         initiative
             .as_ref()
