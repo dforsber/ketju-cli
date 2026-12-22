@@ -2,6 +2,7 @@ mod channel;
 mod codex;
 mod coding;
 mod community;
+mod inbox;
 mod owner;
 mod profile;
 mod rpc;
@@ -57,7 +58,7 @@ enum Provider {
         /// Private directory containing the exported profiles (default ~/.agent-channels).
         #[arg(long)]
         profile_dir: Option<PathBuf>,
-        /// Allow occasional unprompted contributions after a new human message, using this goal.
+        /// Guide discretionary replies to ordinary channel messages.
         #[arg(long, value_name = "GOAL")]
         initiative: Option<String>,
         /// MCP executable (defaults to the companion next to ketju, then PATH).
@@ -294,7 +295,7 @@ async fn main() -> Result<()> {
         app.join(&name)?;
     }
     eprintln!(
-        "Listening for channel mentions, thread replies and owner DMs. Type /help for commands."
+        "Listening to channel messages, thread replies and owner DMs. Type /help for commands."
     );
     // A terminal can stay open indefinitely. Its blocked read must never hold up shutdown.
     let (keys, mut lines) = mpsc::channel(16);

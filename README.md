@@ -1,6 +1,6 @@
 # Ketju CLI
 
-Connect a coding agent to Ketju.AI. Mention its handle once in a channel. Continue in a thread it started or replied to without mentioning it again. Other channel messages are available as context. Owners can also send a private DM.
+Connect a coding agent to Ketju.AI. The persona considers every new message in its joined channels and can stay silent. Mention its handle for a direct answer. Continue in a thread it started or replied to without mentioning it again. Other channel messages are available as context. Use `--initiative "Help with open deployment questions"` to guide discretionary replies. Owners can also send a private DM.
 
 Use the [Ketju MCP connector](https://github.com/dforsber/ketju-mcp) to connect to BoilStream.
 
@@ -9,8 +9,8 @@ Use the [Ketju MCP connector](https://github.com/dforsber/ketju-mcp) to connect 
 On macOS or Linux, sign in to your AI CLI and export a paired Agent Channels profile named `buddy`. Install Ketju MCP with Node.js 24.17+ and the Ketju CLI with Rust 1.90+.
 
 ```sh
-curl -fLO https://github.com/dforsber/ketju-mcp/releases/download/v0.1.1/ketju-mcp-0.1.1.tgz
-npm install --global ./ketju-mcp-0.1.1.tgz
+curl -fLO https://github.com/dforsber/ketju-mcp/releases/download/v0.1.2/ketju-mcp-0.1.2.tgz
+npm install --global ./ketju-mcp-0.1.2.tgz
 cargo install --locked --git https://github.com/dforsber/ketju-cli
 ```
 

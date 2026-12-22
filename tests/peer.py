@@ -168,7 +168,7 @@ def model():
                 decision.update(message="Hi @visitor, " + row["body"], mention_ids=[row["sender_id"]])
             elif "thread_reply" in event:
                 decision["message"] = "Thread follow-up."
-            elif "initiative" in event:
+            elif event.get("channel_message", {}).get("body") == "question after introduction":
                 decision["message"] = "Following up."
             elif "operator_goal" in event:
                 action, room = event["operator_goal"].split()

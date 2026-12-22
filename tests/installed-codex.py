@@ -125,7 +125,7 @@ with tempfile.TemporaryDirectory() as work, ThreadingHTTPServer(("127.0.0.1", 0)
                 wait_until(lambda: count("wait") >= n)
                 with (directory / "alpha").open("w") as pipe:
                     pipe.write(json.dumps(dict(id=str(uuid.uuid4()), sender_id=owner, sender_name="visitor",
-                                               sender_kind="human", body=f"@buddy turn {n}", mentioned=True)) + "\n")
+                                               sender_kind="human", body=("Deployment help requested" if n == 1 else "@buddy turn 2"), mentioned=n == 2)) + "\n")
                 wait_until(lambda: count("sent") >= n)
             wait_until(lambda: count("dm_wait") >= 1)
             with (directory / "alpha").open("w") as pipe:
@@ -140,7 +140,8 @@ with tempfile.TemporaryDirectory() as work, ThreadingHTTPServer(("127.0.0.1", 0)
             else:
                 assert len(requests)==4 and not requests[-1].get("tools")
                 assert all([t.get("name") for t in r["tools"]]==["read_channel_context"] for r in requests[:3])
-            assert "@buddy turn 1" not in json.dumps(requests[-1]), "public context in private turn"
+            assert "channel_message" in json.dumps(requests[0]["input"])
+            assert "Deployment help requested" not in json.dumps(requests[-1]), "public context in private turn"
             child.stdin.write("/quit\n")
             child.stdin.flush()
             assert child.wait(timeout=4) == 0

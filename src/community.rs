@@ -1,16 +1,7 @@
-use crate::{
-    channel::{Arrival, Channel},
-    codex::Codex,
-    profile::Profile,
-};
+use crate::{channel::Channel, codex::Codex, profile::Profile};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
-use std::{
-    collections::VecDeque,
-    path::PathBuf,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{collections::VecDeque, path::PathBuf, sync::Arc};
 use tokio::{sync::mpsc, task::JoinSet};
 use uuid::Uuid;
 
@@ -50,7 +41,8 @@ pub async fn follow(
     let channel = Channel::connect(&opts.mcp, &opts.profile_dir, &profile).await?;
     let schedule =
         crate::schedule::Schedule::open(&opts.profile_dir, &profile, channel.id, channel.clone())?;
-    let (incoming, mut inbox) = mpsc::channel(32);
+    let inbox = Arc::new(crate::inbox::Inbox::default());
+    let incoming = inbox.clone();
     let mut feed = JoinSet::new();
     let reader = channel.clone();
     feed.spawn(async move { reader.forward(incoming).await });
@@ -73,12 +65,9 @@ pub async fn follow(
     let mut awaiting_history = true;
     let mut seen = VecDeque::new();
     let mut model = None;
-    let mut introduced = false;
     let mut updates = VecDeque::<Value>::new();
-    let mut last_initiative = None::<Instant>;
-    let mut turns = VecDeque::<Instant>::new();
     loop {
-        let (trigger, reply, allow_other_leaves) = tokio::select! {
+        let (trigger, reply, candidates, allow_other_leaves) = tokio::select! {
             Some(result) = private.join_next(), if !private.is_empty() => {
                 match result {
                     Ok(Err(e)) => eprintln!("[owner DM] stopped: {e:#}"),
@@ -126,51 +115,38 @@ pub async fn follow(
                     if let Err(e) = channel.post(&text, None, &[]).await { eprintln!("[{alias}] {e:#}"); }
                     continue;
                 }
-                Some(Input::Goal(goal)) => (json!({"operator_goal": goal}), None, true),
+                Some(Input::Goal(goal)) => (json!({"operator_goal": goal}), None, Vec::new(), true),
             },
-            event = inbox.recv() => {
-                let row: Arrival = event.context("channel reader disconnected")?;
-                if row.sender_id == profile.persona || seen.contains(&row.id) { continue; }
-                if seen.len() == 512 { seen.pop_front(); }
-                seen.push_back(row.id);
-                if recent.len() >= 12 { recent.pop_front(); }
-                let context = json!({
-                    "id": row.id, "sender_id": row.sender_id, "name": row.sender_name,
-                    "thread_root":row.thread_root, "body": row.body.chars().take(2000).collect::<String>()
+            batch = inbox.receive() => {
+                let mut rows = batch?;
+                rows.retain(|row| {
+                    if row.sender_id == profile.persona || seen.contains(&row.id) { return false; }
+                    if seen.len() == 512 { seen.pop_front(); }
+                    seen.push_back(row.id);
+                    true
                 });
-                recent.push_back(context.clone());
-                if updates.len() >= 12 { updates.pop_front(); }
-                updates.push_back(context);
-                if row.mentioned {
-                    introduced = true;
-                    (json!({"mention": row}), Some(row.id), false)
-                } else if row.thread_reply && row.thread_root.is_some() && row.sender_kind == "human" {
-                    (json!({"thread_reply":row}), Some(row.id), false)
-                } else {
-                    if !introduced || opts.initiative.is_none() || row.sender_kind != "human"
-                        || last_initiative.is_some_and(|t| t.elapsed() < Duration::from_secs(60)) {
-                        continue;
-                    }
-                    last_initiative = Some(Instant::now());
-                    (json!({"initiative": opts.initiative, "new_message": row}), None, false)
+                let Some(first) = rows.first() else { continue };
+                for row in &rows {
+                    if recent.len() >= 12 { recent.pop_front(); }
+                    recent.push_back(json!({"id":row.id,"sender_id":row.sender_id,"thread_root":row.thread_root,
+                        "body":row.body.chars().take(2000).collect::<String>()}));
                 }
+                let ids = rows.iter().map(|r| r.id).collect();
+                let (event, parent) = if rows.len() > 1 {
+                    (json!({"channel_messages":rows}), None)
+                } else if first.mentioned {
+                    (json!({"mention":first}), Some(first.id))
+                } else if first.thread_reply && first.sender_kind == "human" {
+                    (json!({"thread_reply":first}), Some(first.id))
+                } else {
+                    (json!({"channel_message":first}), Some(first.id))
+                };
+                (event, parent, ids, false)
             }
         };
-        // A misconfigured agent pair must not spend model turns indefinitely.
-        while turns
-            .front()
-            .is_some_and(|t| t.elapsed() >= Duration::from_secs(60))
-        {
-            turns.pop_front();
-        }
-        if turns.len() >= 12 {
-            eprintln!("[{alias}] turn rate limit reached; skipping this event");
-            continue;
-        }
-        turns.push_back(Instant::now());
         let starting = model.is_none();
         let context = if starting { &recent } else { &updates };
-        let input = json!({"room":alias,"configured_rooms":opts.rooms,"followed_rooms": *opts.joined.lock().expect("room state"),"recent_channel_context":context,"event":trigger});
+        let input = json!({"room":alias,"public_posting_last_observed":channel.can_post(),"initiative_goal":opts.initiative,"configured_rooms":opts.rooms,"followed_rooms": *opts.joined.lock().expect("room state"),"recent_channel_context":context,"event":trigger});
         if starting {
             match Codex::start(
                 &opts.codex,
@@ -203,6 +179,14 @@ pub async fn follow(
             }
         };
         updates.clear();
+        let reply = match decision.reply_to {
+            Some(target) if candidates.contains(&target) => Some(target),
+            Some(_) => {
+                eprintln!("[{alias}] reply target outside the current event");
+                continue;
+            }
+            None => reply,
+        };
         if let Some(plan) = decision.schedule
             && let Err(e) = schedule.add(plan)
         {

@@ -22,12 +22,15 @@ pub struct Arrival {
     pub thread_root: Option<Uuid>,
     #[serde(default)]
     pub thread_reply: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spoken_locale: Option<String>,
 }
 pub struct Channel {
     peer: Peer,
     pub(crate) id: Uuid,
     pub(crate) owner_activity: bool,
     posting_control: bool,
+    posting_enabled: std::sync::atomic::AtomicBool,
 }
 impl Channel {
     async fn handshake(bin: &Path, profile: &Path) -> Result<(Peer, bool)> {
@@ -84,6 +87,7 @@ impl Channel {
             id: p.channel,
             owner_activity: false,
             posting_control: false,
+            posting_enabled: false.into(),
         };
         let mut status = channel.tool("connect_agent", json!({})).await?;
         let deadline = Instant::now() + Duration::from_secs(180);
@@ -120,6 +124,7 @@ impl Channel {
                             );
                             channel.owner_activity = has("open_owner_activity");
                             channel.posting_control = has("posting_permission");
+                            channel.set_posting(room["can_send"] == true);
                             let posting = if room["can_send"] == true {
                                 "enabled"
                             } else if room["checking_posting"] == true {
@@ -239,10 +244,10 @@ impl Channel {
             })
             .collect())
     }
-    pub async fn forward(&self, incoming: tokio::sync::mpsc::Sender<Arrival>) -> Result<()> {
+    pub async fn forward(&self, incoming: std::sync::Arc<crate::inbox::Inbox>) -> Result<()> {
         loop {
             for event in self.next("next_channel_activity", self.id).await? {
-                incoming.send(event).await.context("room closed")?;
+                incoming.push(event)?;
             }
         }
     }
@@ -306,6 +311,14 @@ impl Channel {
         ensure!(receipts.len() == 1, "unmatched posting receipt");
         checked_receipt(&receipts[0], &request)
     }
+    pub fn can_post(&self) -> bool {
+        self.posting_enabled
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+    fn set_posting(&self, enabled: bool) {
+        self.posting_enabled
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
+    }
     pub async fn status(&self) -> Result<()> {
         // An owner can approve on another device. Only an explicit status
         // check asks the connector to refresh the decision on this session.
@@ -322,6 +335,7 @@ impl Channel {
             .iter()
             .find(|r| r["id"] == self.id.to_string())
             .context("public channel unavailable")?;
+        self.set_posting(public["can_send"] == true);
         let posting = if public["can_send"] == true {
             "enabled"
         } else if public["checking_posting"] == true {

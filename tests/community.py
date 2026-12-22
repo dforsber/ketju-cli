@@ -56,7 +56,7 @@ def check(directory):
                 wait("wait", room, 2)
             locked = subprocess.run(args, env=env, capture_output=True, timeout=4)
             assert locked.returncode != 0 and b"already follows" in locked.stderr
-            assert not any("thread" in r for r in history())
+            assert not any("sent" in r for r in history())
             command("/status alpha")
             wait("permission_status", "alpha")
             command("/inbox alpha")
@@ -66,7 +66,7 @@ def check(directory):
             first = push("alpha", "@buddy slow", True)
             # Ensure the slower room's turn has actually started.
             until = time.monotonic() + 4
-            while not any("turn" in r for r in history()):
+            while not any(r.get("prompt", {}).get("event", {}).get("mention", {}).get("id") == first for r in history()):
                 assert time.monotonic() < until
                 time.sleep(.01)
             second = push("beta", "@buddy quick", True)
@@ -91,10 +91,11 @@ def check(directory):
             command("/ask alpha join beta")
             wait("join", "beta", 2)
             wait("wait", "beta", 4)
-            before = len([r for r in history() if "turn" in r])
             command("/say alpha fence")
             wait("sent", "alpha", 3)
-            assert before == 5
+            ordinary = [r["prompt"] for r in history() if "channel_message" in r.get("prompt",{}).get("event",{})]
+            assert {p["event"]["channel_message"]["body"] for p in ordinary} >= {"ordinary alpha","ordinary beta","another question"}
+            assert all(p["initiative_goal"] == "Help with open questions" for p in ordinary)
             followup = push("alpha", "can you explain?", thread_root=first, thread_reply=True)
             assert wait("sent", "alpha", 4)["post"]["reply_to"] == followup
             turns = [r for r in history() if "turn" in r]

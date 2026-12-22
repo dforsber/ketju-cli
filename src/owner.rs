@@ -143,7 +143,7 @@ pub async fn follow(channel: Arc<Channel>, profile: &Profile, opts: &Options) ->
                 let session = coding.as_mut().unwrap();
                 match session
                     .turn(
-                        &message.body,
+                        &message,
                         context,
                         crate::coding::OwnerConversation {
                             channel: &channel,
