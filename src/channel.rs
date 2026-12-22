@@ -53,6 +53,8 @@ pub struct ActivityBatch {
 pub struct Channel {
     peer: Peer,
     pub(crate) id: Uuid,
+    persona: Uuid,
+    exact_lookup: bool,
     pub(crate) owner_activity: bool,
     posting_control: bool,
     posting_enabled: std::sync::atomic::AtomicBool,
@@ -127,6 +129,8 @@ impl Channel {
         let mut channel = Self {
             peer,
             id: p.channel,
+            persona: p.persona,
+            exact_lookup: false,
             owner_activity: false,
             posting_control: false,
             posting_enabled: false.into(),
@@ -165,6 +169,10 @@ impl Channel {
                                 "MCP channel reader unavailable"
                             );
                             channel.owner_activity = has("open_owner_activity");
+                            channel.exact_lookup = offered.iter().any(|tool| {
+                                tool["name"] == "read_messages"
+                                    && tool["inputSchema"]["properties"]["message_id"].is_object()
+                            });
                             channel.posting_control = has("posting_permission");
                             channel.set_posting(room["can_send"] == true);
                             let posting = if room["can_send"] == true {
@@ -346,6 +354,96 @@ impl Channel {
         format: Option<&str>,
         image: Option<Uuid>,
     ) -> Result<()> {
+        let (receipt, request) = self
+            .submit_post(text, reply, targets, format, image)
+            .await?;
+        self.confirm_post(&receipt, &request, false)
+            .await
+            .map(|_| ())
+    }
+    pub async fn scheduled_post(
+        &self,
+        text: &str,
+        parent: Option<Uuid>,
+        needs_parent: bool,
+    ) -> Result<Option<Uuid>> {
+        let (receipt, request) = self.submit_post(text, parent, &[], None, None).await?;
+        self.confirm_post(&receipt, &request, needs_parent).await
+    }
+    async fn confirm_post(
+        &self,
+        receipt: &Value,
+        request: &str,
+        needs_parent: bool,
+    ) -> Result<Option<Uuid>> {
+        ensure!(receipt["request_id"] == request, "unmatched send receipt");
+        let uncertain = receipt["status"] == "unconfirmed";
+        if !uncertain {
+            checked_receipt(receipt, request)?;
+        }
+        if !uncertain && !needs_parent {
+            return Ok(None);
+        }
+        let message = receipt["message_id"]
+            .as_str()
+            .and_then(|s| Uuid::parse_str(s).ok());
+        if let Some(id) = message {
+            let found = tokio::time::timeout(Duration::from_secs(5), self.observe_post(id)).await;
+            if matches!(found, Ok(Ok(true))) {
+                return Ok(Some(id));
+            }
+        }
+        if uncertain {
+            checked_receipt(receipt, request)?;
+        }
+        if let Some(id) = message {
+            bail!("parent {id} accepted but not visible in this room; thread replies withheld");
+        }
+        bail!("parent accepted without a message ID; thread replies withheld")
+    }
+    async fn observe_post(&self, id: Uuid) -> Result<bool> {
+        let mut query = json!({"channel_id":self.id,"include_self":true,"limit":25});
+        if self.exact_lookup {
+            query["message_id"] = json!(id);
+            query["wait_ms"] = json!(4000);
+        }
+        let expected = id.to_string();
+        let author = self.persona.to_string();
+        for _ in 0..8 {
+            let page = self.tool("read_messages", query.clone()).await?;
+            ensure!(
+                page.get("channel_id").is_none() || page["channel_id"] == self.id.to_string(),
+                "unexpected receipt conversation"
+            );
+            let rows = page["messages"]
+                .as_array()
+                .context("missing receipt history")?;
+            ensure!(rows.len() <= 25, "invalid receipt history page");
+            if rows.iter().any(|row| {
+                row["id"] == expected
+                    && row["sender_id"] == author
+                    && row["deleted"] != true
+                    && row["removed"] != true
+            }) {
+                return Ok(true);
+            }
+            if self.exact_lookup || (query.get("after").is_some() && rows.is_empty()) {
+                break;
+            }
+            let cursor = page["cursor"].as_str().context("missing receipt cursor")?;
+            query["after"] = json!(cursor);
+            query["wait_ms"] = json!(4000);
+        }
+        Ok(false)
+    }
+    async fn submit_post(
+        &self,
+        text: &str,
+        reply: Option<Uuid>,
+        targets: &[Uuid],
+        format: Option<&str>,
+        image: Option<Uuid>,
+    ) -> Result<(Value, String)> {
         ensure!(
             !text.trim().is_empty() && text.encode_utf16().count() <= 8192 && targets.len() <= 16,
             "invalid outbound message"
@@ -369,7 +467,7 @@ impl Channel {
             .as_array()
             .context("missing posting receipt")?;
         ensure!(receipts.len() == 1, "unmatched posting receipt");
-        checked_receipt(&receipts[0], &request)
+        Ok((receipts[0].clone(), request))
     }
     pub fn can_post(&self) -> bool {
         self.posting_enabled
@@ -458,7 +556,28 @@ pub(crate) fn checked_receipt(receipt: &Value, request: &str) -> Result<()> {
     ensure!(receipt["request_id"] == request, "unmatched send receipt");
     match receipt["status"].as_str() {
         Some("accepted") => return Ok(()),
-        Some("unconfirmed") => bail!("delivery unconfirmed; check the conversation"),
+        Some("unconfirmed") => {
+            let failure = receipt["failure"]
+                .as_str()
+                .filter(|s| matches!(*s, "http" | "transport" | "invalid_receipt"))
+                .unwrap_or("missing acknowledgement");
+            let mut detail = failure.to_owned();
+            if let Some(status) = receipt["http_status"]
+                .as_u64()
+                .filter(|s| (100..600).contains(s))
+            {
+                detail.push_str(&format!(" HTTP {status}"));
+            }
+            for field in ["event_id", "message_id"] {
+                if let Some(id) = receipt[field]
+                    .as_str()
+                    .and_then(|s| Uuid::parse_str(s).ok())
+                {
+                    detail.push_str(&format!(", {field} {id}"));
+                }
+            }
+            bail!("delivery unconfirmed ({detail}); check the conversation")
+        }
         Some("not_sent") => (),
         _ => bail!("invalid send receipt"),
     }
@@ -467,7 +586,12 @@ pub(crate) fn checked_receipt(receipt: &Value, request: &str) -> Result<()> {
         .filter(|s| {
             matches!(
                 *s,
-                "session_limit" | "session_unavailable" | "owner_pair_unavailable" | "unauthorized"
+                "session_limit"
+                    | "session_unavailable"
+                    | "owner_pair_unavailable"
+                    | "unauthorized"
+                    | "slow_down"
+                    | "unsupported_conversations"
             )
         })
         .unwrap_or("check the connection and permissions");

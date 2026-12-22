@@ -151,7 +151,7 @@ pub async fn follow(
                     recent.push_back(json!({"id":row.id,"sender_id":row.sender_id,"thread_root":row.thread_root,
                         "body":row.body.chars().take(2000).collect::<String>()}));
                 }
-                let ids = rows.iter().map(|r| r.id).collect();
+                let ids = rows.iter().flat_map(|r| [Some(r.id),r.thread_root].into_iter().flatten()).collect();
                 let (mut event, parent) = match rows.as_slice() {
                     [] => (json!({}), None),
                     [one] if one.mentioned => (json!({"mention":one}), Some(one.id)),
@@ -163,6 +163,11 @@ pub async fn follow(
                 if !membership.is_empty() {
                     event["channel_membership"] = json!(membership);
                 }
+                // Bursts of replies to the same thread still have a clear destination.
+                let parent = parent.or_else(|| {
+                    let root = rows.first()?.thread_root?;
+                    rows.iter().all(|row| row.thread_root == Some(root)).then(|| rows[0].id)
+                });
                 (event, parent, ids, false)
             }
         };
@@ -200,21 +205,38 @@ pub async fn follow(
             }
         };
         updates.clear();
+        let contains_thread = trigger["channel_messages"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|r| r["thread_root"].is_string()));
         let reply = match decision.reply_to {
-            Some(target) if candidates.contains(&target) => Some(target),
+            Some(target)
+                if candidates.contains(&target) || trigger.get("operator_goal").is_some() =>
+            {
+                Some(target)
+            }
             Some(_) => {
                 eprintln!("[{alias}] reply target outside the current event");
                 continue;
             }
+            None if contains_thread
+                && reply.is_none()
+                && (decision.message.is_some() || decision.schedule.is_some()) =>
+            {
+                eprintln!("[{alias}] multiple reply destinations; channel post withheld");
+                continue;
+            }
             None => reply,
         };
+        let threaded = decision.schedule.as_ref().is_some_and(|p| p.threaded());
         if let Some(plan) = decision.schedule
-            && let Err(e) = schedule.add(plan)
+            && let Err(e) = schedule.add_at(plan, reply)
         {
             eprintln!("[{alias}] schedule refused: {e:#}");
             continue;
         }
-        if let Some(text) = decision.message {
+        if let Some(text) = decision.message
+            && !threaded
+        {
             match channel
                 .post_rich(
                     &text,

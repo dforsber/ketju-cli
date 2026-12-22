@@ -28,7 +28,8 @@ def mcp(path):
     sel.register(sys.stdin, selectors.EVENT_READ)
     pipe = os.fdopen(os.open(directory / room, os.O_RDWR), "r")
     sel.register(pipe, selectors.EVENT_READ)
-    can_send = False
+    can_send = bool(os.environ.get("KETJU_TEST_THREADS"))
+    echoes = {}
     arrived = []
     waiter = None
     private_rows, private_queue, private_waiter = [], [], None
@@ -53,7 +54,10 @@ def mcp(path):
 
     for source, msg in frames():
         if source is pipe:
-            if msg.pop("owner_dm", False):
+            if "batch" in msg and os.environ.get("KETJU_TEST_THREADS"):
+                arrived.extend(msg["batch"])
+                echoes.update({row["id"]:row for row in msg["batch"]})
+            elif msg.pop("owner_dm", False):
                 private_rows.append(msg)
                 private_queue.append(msg)
             else:
@@ -70,7 +74,7 @@ def mcp(path):
                     record(legacy=room)
                 reply(rid, protocolVersion="2025-11-25", capabilities={"experimental": caps})
             elif method == "tools/list":
-                reply(rid, tools=[{"name":"next_channel_activity"},{"name":"posting_permission"}] + ([{"name":"open_owner_activity"}] if supports_dm else []))
+                reply(rid, tools=[{"name":"next_channel_activity"},{"name":"posting_permission"}] + ([{"name":"read_messages","inputSchema":{"properties":{"message_id":{"type":"string"}}}}] if os.environ.get("KETJU_TEST_EXACT") else []) + ([{"name":"open_owner_activity"}] if supports_dm else []))
             else:
                 name = msg["params"]["name"]
                 args = msg["params"]["arguments"]
@@ -102,6 +106,17 @@ def mcp(path):
                         can_send = True
                         record(permission_status=room)
                         data = dict(status="approved")
+                    elif name == "read_messages" and os.environ.get("KETJU_TEST_THREADS"):
+                        assert args["channel_id"] == channel and args["include_self"]
+                        # Production public snapshots omit channel_id. Deliver echoes on the
+                        # cursor wait too, exercising the race after the ingest acknowledgement.
+                        if "message_id" in args:
+                            assert args["wait_ms"] > 0 and "after" not in args
+                            match = echoes.get(args["message_id"])
+                            data = dict(cursor=str(uuid.uuid4()),messages=[match] if match else [])
+                            record(exact=room)
+                        else:
+                            data = dict(cursor=str(uuid.uuid4()), messages=list(echoes.values()) if args.get("after") else [])
                     elif name == "read_messages":
                         if args["channel_id"] == dm:
                             reply(rid, structuredContent=dict(messages=private_rows))
@@ -126,6 +141,17 @@ def mcp(path):
                         if post["body"] == "refused":
                             record(refused=room)
                             reply(rid, isError=True, content=[dict(type="text",text="Read-only conversation.")])
+                            continue
+                        if os.environ.get("KETJU_TEST_THREADS"):
+                            mid = str(uuid.uuid4())
+                            if "reply_to" in post:
+                                assert post["reply_to"] in echoes
+                            record(sent=room, post=post, mid=mid, at=time.time())
+                            if post["body"] not in ["missing","ack only"]:
+                                actor = profile["owner"] if post["body"] == "wrong actor" else profile["persona"]
+                                echoes[mid] = dict(id=mid,sender_id=actor,deleted=post["body"]=="deleted")
+                            status = "unconfirmed" if post["body"] in ["root B","missing","wrong actor","deleted"] else "accepted"
+                            reply(rid, structuredContent=dict(receipts=[dict(request_id=post["request_id"],status=status,message_id=mid)]))
                             continue
                         record(sent=room, post=post)
                         status = "unconfirmed" if post["body"] == "uncertain" else "accepted"
@@ -173,6 +199,10 @@ def model():
             elif "schedule_correction" in event:
                 assert "empty" in event["schedule_correction"]["validation_error"]
                 decision.update(schedule=dict(delay_seconds=0,interval_seconds=5,messages=[f"haiku {n+1}" for n in range(10)]))
+            elif "channel_messages" in event and os.environ.get("KETJU_TEST_THREADS"):
+                decision["message"] = "batch answer"
+                if event["channel_messages"][-1]["body"] == "selected":
+                    decision["reply_to"] = event["channel_messages"][-1]["id"]
             elif "channel_membership" in event:
                 record(roster=data["room"], changes=event["channel_membership"])
             elif "mention" in event:
@@ -184,6 +214,10 @@ def model():
                 decision["message"] = "Thread follow-up."
             elif event.get("channel_message", {}).get("body") == "question after introduction":
                 decision["message"] = "Following up."
+            elif "operator_goal" in event and os.environ.get("KETJU_TEST_THREADS"):
+                labels = event["operator_goal"].split(",")
+                decision.update(message="UNWANTED extra channel post", schedule=dict(delay_seconds=0,interval_seconds=120 if os.environ.get("KETJU_TEST_TWO_MINUTES") and labels[0]=="root A" else 1,
+                    messages=[dict(body=label,replies=[label+" detail"]) for label in labels]))
             elif "operator_goal" in event:
                 action, room = event["operator_goal"].split()
                 decision[action] = [room]
