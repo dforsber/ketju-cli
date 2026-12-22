@@ -48,7 +48,7 @@ class Model(BaseHTTPRequestHandler):
         publication = "public_post" in shape.get("required", [])
         if publication:
             assert "https://example.org/demo.mp4" in json.dumps(body["input"])
-        output = json.dumps(dict(message=None, public_post="https://example.org/demo.mp4", mention_ids=[], join=[], leave=[])) if publication else decision
+        output = json.dumps({"channel":"alpha","public_post":"https://example.org/demo.mp4","missing":None}) if publication else decision
         item = dict(type="message", role="assistant", id=mid, status="completed", phase="final_answer",
                     content=[dict(type="output_text", text=output, annotations=[])])
         response = dict(id=rid, object="response", model="local", status="completed", output=[item],
@@ -134,7 +134,7 @@ with tempfile.TemporaryDirectory() as work, ThreadingHTTPServer(("127.0.0.1", 0)
     if workspace_mode:
         first.mkdir();second.mkdir()
         args.extend(["--workspace",str(first),"--workspace",str(second),"--","-c",'model="private fixture model"'])
-    env = dict(os.environ, KETJU_TEST_DIR=work, KETJU_TEST_DM="1", KETJU_TEST_GENERAL="1", KETJU_TEST_RETAINED="1" if workspace_mode else "")
+    env = dict(os.environ, KETJU_TEST_DIR=work, KETJU_TEST_DM="1", KETJU_TEST_GENERAL="1", KETJU_TEST_WRITABLE="1", KETJU_TEST_RETAINED="1" if workspace_mode else "")
     if workspace_mode:
         unsupported = "--ketju-unknown-codex-option"
         denied = subprocess.run([*args, unsupported], cwd=work, env=env, capture_output=True, text=True, timeout=8)
@@ -173,12 +173,12 @@ with tempfile.TemporaryDirectory() as work, ThreadingHTTPServer(("127.0.0.1", 0)
             assert "Deployment help requested" not in json.dumps(requests[-1]), "public context in private turn"
             with (directory / "alpha").open("w") as pipe:
                 pipe.write(json.dumps(dict(id=str(uuid.uuid4()), sender_id=owner, sender_name="owner", sender_kind="human",
-                                           body="Laitatko nämä mediat myös alpha kanavalle", mentioned=False, owner_dm=True))+"\n")
+                                           body="Publish a message with media to the alpha channel", mentioned=False, owner_dm=True))+"\n")
             wait_until(lambda: count("private_post")==2)
             records = [json.loads(row) for row in events.read_text().splitlines()]
             public = [r["post"] for r in records if r.get("sent")=="alpha" and r["post"]["body"]=="https://example.org/demo.mp4"]
             assert len(public)==1 and "reply_to" not in public[0]
-            assert [r["private_text"] for r in records if "private_text" in r][-1]=="Viesti lähetetty kanavalle #alpha."
+            assert [r["private_text"] for r in records if "private_text" in r][-1]=="Posted in #alpha."
             child.stdin.write("/quit\n")
             child.stdin.flush()
             assert child.wait(timeout=4) == 0

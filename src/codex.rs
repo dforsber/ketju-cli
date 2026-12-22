@@ -17,7 +17,6 @@ use uuid::Uuid;
 pub struct Decision {
     pub message: Option<String>,
     pub reply_to: Option<ReplyTarget>,
-    pub public_post: Option<String>,
     pub schedule: Option<crate::schedule::Plan>,
     pub format: Option<String>,
     pub image_id: Option<Uuid>,
@@ -42,19 +41,13 @@ impl TryFrom<String> for ReplyTarget {
     }
 }
 
-fn schema(public: bool, owner_public_request: bool) -> Value {
+fn schema(public: bool) -> Value {
     let names = json!({"type":"array","items":{"type":"string"}});
     let mut schema = json!({"type":"object","properties":{"reply_to":{"type":["string","null"]},"format":{"enum":["plain","html",null],"type":["string","null"]},"image_id":{"type":["string","null"]},"schedule":{"anyOf":[crate::schedule::Plan::schema(public),{"type":"null"}]},"message":{"type":["string","null"]},"mention_ids":names,"join":names,"leave":names},"required":["message","reply_to","mention_ids","join","leave","schedule","format","image_id"],"additionalProperties":false});
     if public {
         schema["properties"]["reply_to"]["description"] = json!(
             "Use channel for a new top-level post, a visible message UUID for a thread, or null for a contextual reply."
         );
-    } else if owner_public_request {
-        schema["properties"]["public_post"] = json!({"type":["string","null"],"description":"Only on a clear request from the owner, provide the exact final text to publish in the named public channel. Otherwise null."});
-        schema["required"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!("public_post"));
     }
     schema
 }
@@ -221,22 +214,67 @@ impl Codex {
     }
     pub async fn decide(&mut self, input: Value) -> Result<Decision> {
         tokio::time::timeout(Duration::from_secs(300), async {
-            let decision = self.turn(input).await?;
+            let output = schema(matches!(self.scope, ReadScope::Room(_)));
+            let mut decision: Decision = self.turn(input, &output).await?;
             if let Some(plan) = &decision.schedule
                 && let Err(error) = plan.validate()
             {
                 // Both turns only propose a decision. No schedule has been
                 // persisted and no conversation message has been sent yet.
-                return self.turn(json!({"event":{"schedule_correction":{
+                decision = self.turn(json!({"event":{"schedule_correction":{
                     "validation_error":error.to_string(),
                     "instruction":"Correct the unsent plan for the original request, or return schedule=null and explain the limitation. No part of the previous decision was applied."
-                }}})).await;
+                }}}), &output).await?;
             }
+            ensure!(decision.join.len() + decision.leave.len() <= 16 && decision.mention_ids.len() <= 16, "too many actions");
             Ok(decision)
         }).await.context("Codex turn timed out")?
     }
-    async fn turn(&mut self, input: Value) -> Result<Decision> {
-        let started=self.peer.call("turn/start",json!({"threadId":self.thread,"environments":[],"input":[{"type":"text","text":serde_json::to_string(&input)?}],"outputSchema":schema(matches!(self.scope, ReadScope::Room(_)), input["owner_public_destination"].is_string())})).await?;
+    pub async fn publication(
+        &mut self,
+        input: Value,
+        room: &str,
+    ) -> Result<crate::owner_post::Proposal> {
+        ensure!(
+            matches!(self.scope, ReadScope::Owner { .. }),
+            "private owner turn required"
+        );
+        let output = crate::owner_post::proposal_schema(room);
+        let proposal: crate::owner_post::Proposal =
+            tokio::time::timeout(Duration::from_secs(300), self.turn(input, &output))
+                .await
+                .context("Codex publication turn timed out")??;
+        ensure!(
+            proposal.channel == room,
+            "unexpected channel in publication"
+        );
+        if let Some(body) = &proposal.public_post {
+            ensure!(
+                proposal.missing.is_none()
+                    && !body.trim().is_empty()
+                    && body.encode_utf16().count() <= 8192,
+                "invalid channel post proposal"
+            );
+        }
+        Ok(proposal)
+    }
+    async fn turn<T: serde::de::DeserializeOwned>(
+        &mut self,
+        input: Value,
+        output: &Value,
+    ) -> Result<T> {
+        let content = if let (Some(channel), Some(request)) = (
+            input["owner_public_destination"].as_str(),
+            input["event"]["owner_dm"]["body"].as_str(),
+        ) {
+            json!([
+                {"type":"text","text":serde_json::to_string(&input)?},
+                {"type":"text","text":format!("New authenticated owner DM. Joined public destination is #{channel}. The local host executes your post_channel_message action on that channel. If asked to publish now, fill public_post with the finished message, including the requested links, and set missing to null. Set missing if you need more information. Leave both null only for a private discussion. The owner's current words follow.\n{request}")}
+            ])
+        } else {
+            json!([{"type":"text","text":serde_json::to_string(&input)?}])
+        };
+        let started=self.peer.call("turn/start",json!({"threadId":self.thread,"environments":[],"input":content,"outputSchema":output})).await?;
         let id = started["turn"]["id"]
             .as_str()
             .context("missing Codex turn ID")?;
@@ -275,15 +313,8 @@ impl Codex {
                     p["turn"]["status"] == "completed",
                     "Codex turn did not complete"
                 );
-                let decision: Decision =
-                    serde_json::from_str(answer.as_deref().context("no final answer")?)
-                        .context("invalid Codex chat decision")?;
-                ensure!(
-                    decision.join.len() + decision.leave.len() <= 16
-                        && decision.mention_ids.len() <= 16,
-                    "too many actions"
-                );
-                return Ok(decision);
+                return serde_json::from_str(answer.as_deref().context("no final answer")?)
+                    .context("invalid Codex chat decision");
             }
         }
         bail!("Codex disconnected during turn")

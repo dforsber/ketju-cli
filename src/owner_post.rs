@@ -1,5 +1,7 @@
 //! Route a fresh owner's explicit public post through the named joined room.
 use crate::{channel::Channel, codex::LiveRooms, owner::reply, profile};
+use serde::Deserialize;
+use serde_json::{Value, json};
 
 #[derive(Debug, PartialEq)]
 pub struct Request {
@@ -55,82 +57,85 @@ pub fn parse(input: &str) -> Option<Request> {
     None
 }
 
-/// Keep the destination outside the model. Recognize publication requests in a
-/// fresh owner message and require exactly one named, already joined room.
+/// Bind publication to a single joined room named by the owner. Never infer a
+/// destination from a link, a private reply, or the model's generated text.
 pub fn named_destination(input: &str, joined: &[String]) -> Option<String> {
     let lowercase = input.trim().to_lowercase();
     let words: Vec<_> = lowercase
-        .split(|c: char| !c.is_alphanumeric() && !matches!(c, '#' | '_' | '-'))
+        .split_whitespace()
+        .filter(|s| !s.contains("://"))
+        .flat_map(|s| s.split(|c: char| !c.is_alphanumeric() && !matches!(c, '#' | '_' | '-')))
         .filter(|s| !s.is_empty())
         .collect();
-    let mut lead = words.as_slice();
-    for prefix in [
-        &["could", "you"][..],
-        &["can", "you"],
-        &["would", "you"],
-        &["voisitko"],
-        &["kan", "du"],
-    ] {
-        if let Some(rest) = lead.strip_prefix(prefix) {
-            lead = rest;
-            break;
-        }
-    }
-    if lead.first() == Some(&"please") {
-        lead = &lead[1..];
-    }
-    if !matches!(
-        lead.first().copied(),
-        Some(
-            "post"
-                | "send"
-                | "share"
-                | "publish"
-                | "write"
-                | "forward"
-                | "laita"
-                | "laitatko"
-                | "laittaa"
-                | "lähetä"
-                | "lähetätkö"
-                | "lähettää"
-                | "jaa"
-                | "jaatko"
-                | "jakaa"
-                | "julkaise"
-                | "kirjoita"
-                | "kirjoitatko"
-                | "kirjoittaa"
-                | "skicka"
-                | "dela"
-                | "skriv"
-                | "publicera"
-        )
-    ) {
+    // A destination only makes the structured action available. Codex must
+    // distinguish an immediate instruction from a question, draft or quotation.
+    // Keep obvious private requests out of the publication turn entirely.
+    if words.iter().any(|w| matches!(*w, "älä" | "never" | "inte"))
+        || words
+            .windows(2)
+            .any(|p| matches!(p, ["do", "not"] | ["don", "t"] | ["send", "me"]))
+        || matches!(words.first(), Some(&"read" | &"draft"))
+    {
         return None;
     }
-    let mut named = None;
+
+    let mut target = None;
+    let mut directed = false;
     for (i, &word) in words.iter().enumerate() {
-        let tagged = word.strip_prefix('#');
-        let bare = tagged.unwrap_or(word);
-        let suffix = bare
-            .strip_suffix("-kanavalle")
-            .filter(|room| !room.is_empty());
-        let room = suffix.unwrap_or(bare);
-        let adjacent = i > 0 && words[i - 1] == "kanavalle"
-            || matches!(
-                words.get(i + 1),
-                Some(&"kanavalle" | &"-kanavalle" | &"channel" | &"kanalen")
-            );
-        if tagged.is_some() || suffix.is_some() || adjacent && joined.iter().any(|r| r == room) {
-            let alias = joined.iter().find(|r| r.as_str() == room)?;
-            if named.is_some_and(|prior| prior != alias) {
+        let bare = word.trim_start_matches('#');
+        let tagged = bare != word;
+        let base = ["-kanavalle", "-kanavalla", "-kanavaan", "-kanalen"]
+            .iter()
+            .find_map(|s| bare.strip_suffix(s).filter(|name| !name.is_empty()))
+            .unwrap_or(bare);
+        let matches = |alias: &&String| {
+            let suffix = base.strip_prefix(alias.as_str());
+            matches!(suffix, Some("" | "iin" | "issa" | "issä" | "ille"))
+        };
+        // Exact aliases win over inflection (a workspace may have both).
+        let matched = joined
+            .iter()
+            .find(|r| r.as_str() == base)
+            .or_else(|| joined.iter().find(matches));
+        let Some(room) = matched else {
+            if tagged || base != bare {
                 return None;
             }
-            named = Some(alias);
+            continue;
+        };
+        if target.is_some_and(|prior| prior != room) {
+            return None;
         }
+        target = Some(room);
+        let prev = i.checked_sub(1).map(|p| words[p]);
+        let next = words.get(i + 1).copied();
+        if matches!(prev, Some("from" | "about" | "of")) {
+            return None;
+        }
+        directed |= tagged
+            || bare != room
+            || matches!(
+                prev,
+                Some(
+                    "to" | "in"
+                        | "on"
+                        | "into"
+                        | "till"
+                        | "i"
+                        | "kanavalle"
+                        | "kanavalla"
+                        | "channel"
+                        | "kanalen"
+                )
+            )
+            || matches!(
+                next,
+                Some(
+                    "channel" | "kanalen" | "kanavalle" | "-kanavalle" | "kanavalla" | "-kanavalla"
+                )
+            );
     }
-    named.cloned()
+    target.filter(|_| directed).cloned()
 }
 
 // A generated public post can share ordinary links. Signed object URLs carry
@@ -146,9 +151,67 @@ pub fn has_private_download(text: &str) -> bool {
     .any(|marker| lower.contains(marker))
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Proposal {
+    pub channel: String,
+    pub public_post: Option<String>,
+    pub missing: Option<Missing>,
+}
+
+pub fn proposal_schema(room: &str) -> Value {
+    json!({
+        "type":"object", "additionalProperties":false,
+        "properties":{
+            "channel":{"type":"string","enum":[room]},
+            "public_post":{"type":["string","null"],"description":"Put the finished public message here to execute post_channel_message. Use Markdown for image links and direct URLs for audio and video. Null only for a private question or clarification."},
+            "missing":{"type":["string","null"],"enum":["content","media","private_media",null],"description":"For a request to publish, identify any missing detail, otherwise null. If the owner did not ask for publication, both public_post and missing are null."}
+        },
+        "required":["channel","public_post","missing"]
+    })
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Missing {
+    Content,
+    Media,
+    PrivateMedia,
+}
+
+impl Missing {
+    pub fn question(&self, room: &str, finnish: bool) -> String {
+        match (self, finnish) {
+            (Self::Content, true) => format!("Mistä haluat minun kirjoittavan kanavalle #{room}?"),
+            (Self::Content, false) => {
+                format!("What would you like the post in #{room} to be about?")
+            }
+            (Self::Media, true) => {
+                format!("Minkä kuvan, äänitteen tai videon haluat jakaa kanavalle #{room}?")
+            }
+            (Self::Media, false) => {
+                format!("Which image, audio clip or video should I share in #{room}?")
+            }
+            (Self::PrivateMedia, true) => {
+                format!("Tämä media on yksityinen. Onko sinulla julkinen linkki kanavalle #{room}?")
+            }
+            (Self::PrivateMedia, false) => {
+                format!("That media is private. Do you have a public link I can share in #{room}?")
+            }
+        }
+    }
+}
+
 impl Request {
     pub async fn publish(self, rooms: &LiveRooms, private: &Channel, finnish: bool) {
         let room = &self.room;
+        if has_private_download(&self.text) {
+            let notice = Missing::PrivateMedia.question(room, finnish);
+            if let Err(e) = reply(private, &notice).await {
+                eprintln!("[owner DM] media status delivery: {e:#}; no retry");
+            }
+            return;
+        }
         let sent = match rooms.get(room) {
             Ok(channel) => channel.post(&self.text, None, &[]).await,
             Err(error) => Err(error),
@@ -203,6 +266,16 @@ mod tests {
             "Laitatko kuvat agents -kanavalle kiitos?",
             "Lähetä kuvat kanavalle agents",
             "Share these links in the agents channel",
+            "Publish to agents a message with media",
+            "Publish a message with media to the agents channel",
+            "The agents channel could use a welcome video. Please put one there.",
+            "Onko mahdollista julkaista nämä videot agents-kanavalle?",
+            "Voitko julkaista kuvan ja videon agentsissa?",
+            "Voisitko tehdä mediaa sisältävän julkaisun kanavalle agents?",
+            "I'd like you to post a message with media in agents",
+            "Please share the MP3 and the video to the channel agents",
+            "Hey Buddy, could you publish this video on agents?",
+            "Lägg upp videon i kanalen agents",
         ] {
             assert_eq!(
                 named_destination(input, &joined).as_deref(),
@@ -218,6 +291,10 @@ mod tests {
             "Send to #agents and #work",
             "Share this in #other instead of agents kanavalle",
             "Send me notes about agents",
+            "Send me the latest news from #agents",
+            "Don't publish to agents a message with media",
+            "Draft a message to agents but don't publish it",
+            "Post this to agents and work",
         ] {
             assert!(named_destination(input, &joined).is_none(), "{input}");
         }

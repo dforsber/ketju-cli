@@ -159,9 +159,73 @@ pub async fn follow(
                         .collect();
                 }
             }
-            if let Some(workspace) = &opts.workspace
-                && destination.is_none()
-            {
+            if model.is_none() && (opts.workspace.is_none() || destination.is_some()) {
+                match Codex::start(
+                    &opts.codex,
+                    &opts.codex_args,
+                    &profile.handle,
+                    profile.instructions.as_deref(),
+                    crate::codex::ReadScope::Owner {
+                        rooms: opts.live_rooms.clone(),
+                        primary: primary.to_owned(),
+                    },
+                )
+                .await
+                {
+                    Ok(thread) => model = Some(thread),
+                    Err(e) => {
+                        eprintln!("[owner DM] Codex unavailable: {e:#}");
+                        continue;
+                    }
+                }
+            }
+            let input = || json!({"room":"owner_dm","primary_public_room":primary,"joined_public_rooms":opts.live_rooms.names(),"recent_private_context":context,"event":{"owner_dm":message}});
+            if let Some(room) = destination {
+                let mut prompt = input();
+                prompt["owner_public_destination"] = json!(room);
+                let action = model
+                    .as_mut()
+                    .expect("private thread started")
+                    .publication(prompt, &room)
+                    .await;
+                match action {
+                    Ok(proposal) => {
+                        if let Some(text) = proposal.public_post {
+                            dispatch(
+                                crate::owner_post::Request { room, text },
+                                &mut publications,
+                                &channel,
+                                &opts.live_rooms,
+                                &message,
+                            )
+                            .await;
+                            continue;
+                        }
+                        if let Some(missing) = proposal.missing {
+                            if let Err(e) =
+                                reply(&channel, &missing.question(&room, finnish(&message))).await
+                            {
+                                eprintln!("[owner DM] publication question: {e:#}; no retry");
+                            }
+                            continue;
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("[owner DM] incomplete publication turn: {e:#}");
+                        model = None;
+                        let notice = if finnish(&message) {
+                            format!("En voinut valmistella viestiä kanavalle #{room}.")
+                        } else {
+                            format!("I couldn't prepare the message for #{room}.")
+                        };
+                        if let Err(e) = reply(&channel, &notice).await {
+                            eprintln!("[owner DM] {e:#}; no retry");
+                        }
+                        continue;
+                    }
+                }
+            }
+            if let Some(workspace) = &opts.workspace {
                 if coding.is_none() {
                     match crate::coding::Coding::open(opts, profile, dm, workspace, &channel).await
                     {
@@ -201,31 +265,10 @@ pub async fn follow(
                 }
                 continue;
             }
-            if model.is_none() {
-                match Codex::start(
-                    &opts.codex,
-                    &opts.codex_args,
-                    &profile.handle,
-                    profile.instructions.as_deref(),
-                    crate::codex::ReadScope::Owner {
-                        rooms: opts.live_rooms.clone(),
-                        primary: primary.to_owned(),
-                    },
-                )
-                .await
-                {
-                    Ok(thread) => model = Some(thread),
-                    Err(e) => {
-                        eprintln!("[owner DM] Codex unavailable: {e:#}");
-                        continue;
-                    }
-                }
-            }
-            let input = json!({"owner_public_destination":destination,"room":"owner_dm","primary_public_room":primary,"joined_public_rooms":opts.live_rooms.names(),"recent_private_context":context,"event":{"owner_dm":message}});
             let decision = match model
                 .as_mut()
                 .expect("private thread started")
-                .decide(input)
+                .decide(input())
                 .await
             {
                 Ok(value) => value,
@@ -235,29 +278,6 @@ pub async fn follow(
                     continue;
                 }
             };
-            if let (Some(room), Some(text)) = (destination, decision.public_post) {
-                if decision.image_id.is_some() || crate::owner_post::has_private_download(&text) {
-                    let notice = if finnish(&message) {
-                        "Tarvitsen julkisen linkin, jotta voin jakaa tämän kanavalle."
-                    } else {
-                        "I need a public link to share this in the channel."
-                    };
-                    if let Err(e) = reply(&channel, notice).await {
-                        eprintln!("[owner DM] media status delivery: {e:#}; no retry");
-                    }
-                    continue;
-                }
-                let post = crate::owner_post::Request { room, text };
-                dispatch(
-                    post,
-                    &mut publications,
-                    &channel,
-                    &opts.live_rooms,
-                    &message,
-                )
-                .await;
-                continue;
-            }
             if let Some(plan) = decision.schedule
                 && let Err(e) = schedule.add(plan)
             {
@@ -290,10 +310,18 @@ pub async fn follow(
 }
 
 pub(crate) fn finnish(message: &crate::channel::Arrival) -> bool {
-    message.spoken_locale.as_deref() == Some("fi")
-        || ["kirjoit", "lähet", "julkaise", "voisitko", "laita", "jaa"]
+    match message.spoken_locale.as_deref() {
+        Some("fi") => true,
+        Some("en") => false,
+        _ => {
+            let text = message.body.trim_start().to_lowercase();
+            [
+                "kirjoit", "lähet", "julkais", "voitko", "voisitko", "onko", "laita", "jaa", "tee ",
+            ]
             .iter()
-            .any(|prefix| message.body.trim_start().to_lowercase().starts_with(prefix))
+            .any(|prefix| text.starts_with(prefix))
+        }
+    }
 }
 
 async fn dispatch(

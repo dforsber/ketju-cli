@@ -28,7 +28,7 @@ def mcp(path):
     sel.register(sys.stdin, selectors.EVENT_READ)
     pipe = os.fdopen(os.open(directory / room, os.O_RDWR), "r")
     sel.register(pipe, selectors.EVENT_READ)
-    can_send = bool(os.environ.get("KETJU_TEST_THREADS"))
+    can_send = bool(os.environ.get("KETJU_TEST_THREADS") or os.environ.get("KETJU_TEST_WRITABLE"))
     echoes = {}
     arrived = []
     waiter = None
@@ -103,7 +103,7 @@ def mcp(path):
                         if args["body"] == "Posted in #alpha.":
                             sent_confirmations += 1
                         if args["body"] == "private answer uncertain" or (args["body"] == "Posted in #alpha." and sent_confirmations == 3):
-                            receipt.update(status="unconfirmed", failure="http", http_status=403, event_id=str(uuid.uuid4()), message_id=str(uuid.uuid4()))
+                            receipt.update(status="unconfirmed", failure="http", http_status=403, denial="binding_expired", failed_at="2026-12-22T19:00:00.000Z", event_id=str(uuid.uuid4()), message_id=str(uuid.uuid4()))
                         data = dict(receipt=receipt)
                     elif name == "connect_agent":
                         record(admission=room)
@@ -241,10 +241,23 @@ def model():
             decision = dict(message=None, mention_ids=[], join=[], leave=[])
             if "owner_dm" in event:
                 if data.get("owner_public_destination") == "alpha":
-                    assert "public_post" in p["outputSchema"]["required"]
-                    decision["public_post"] = ("https://example.org/demo.mp4" if event["owner_dm"]["body"].startswith("Laitatko") else "Welcome, everyone!")
-                    if event["owner_dm"]["body"] == "Share this private download in #alpha":
-                        decision["public_post"] = "https://example.org/private.mp4?X-Amz-Signature=synthetic"
+                    schema = p["outputSchema"]
+                    assert schema["properties"]["channel"]["enum"] == ["alpha"]
+                    request = event["owner_dm"]["body"]
+                    action = dict(channel="alpha",public_post="Welcome, everyone!",missing=None)
+                    if request.startswith("Laitatko"):
+                        action["public_post"] = "https://example.org/demo.mp4"
+                    elif "private download" in request:
+                        action["public_post"] = "https://example.org/private.mp4?X-Amz-Signature=synthetic"
+                    elif "with media" in request:
+                        action["public_post"] = "![Demo](https://example.org/photo.jpg) https://example.org/demo.mp3 https://example.org/demo.mp4"
+                    elif "without a public link" in request:
+                        action.update(public_post=None, missing="media")
+                    elif "explain how" in request:
+                        action.update(public_post=None)
+                    elif "wrong destination fixture" in request:
+                        action["channel"] = "beta"
+                    decision = action
                 elif event["owner_dm"]["body"] == "schedule ten":
                     plan = p["outputSchema"]["properties"]["schedule"]["anyOf"][0]
                     assert plan["properties"]["messages"]["minItems"] == 1

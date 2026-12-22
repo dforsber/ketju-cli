@@ -160,6 +160,20 @@ def check(directory):
             push(leader, "Share this private download in #alpha", private=True)
             assert "public link" in wait("private_post", leader, 10)["private_text"]
             assert not any("X-Amz-Signature=" in r.get("post",{}).get("body","") for r in history())
+            push(leader, "Publish to alpha a message with media", private=True)
+            media = wait("sent", "alpha", before+7)["post"]
+            assert "reply_to" not in media and all(ext in media["body"] for ext in (".jpg)",".mp3",".mp4"))
+            assert wait("private_post", leader, 11)["private_text"] == "Posted in #alpha."
+            for n, (request, expected) in enumerate([
+                ("Share media without a public link in the alpha channel", "Which image"),
+                ("Post to #alpha: https://example.org/a?X-Amz-Signature=synthetic", "public link"),
+                ("Can you explain how I could post in the alpha channel?", "private answer"),
+                ("Publish the wrong destination fixture to alpha", "couldn't prepare"),
+            ], start=12):
+                push(leader, request, private=True)
+                assert expected in wait("private_post", leader, n)["private_text"]
+            assert sum(r.get("sent")=="alpha" for r in history()) == before+7
+            assert not any(r.get("post",{}).get("body")=="Welcome, everyone!" and r.get("sent")=="beta" for r in history())
             push(leader, "Post to #alpha: impostor", sender=str(uuid.uuid4()), private=True)
             assert not any(r.get("post",{}).get("body") in ("do not send","impostor") for r in history())
             assert len(private_turns) == 2 and len({r["turn"] for r in private_turns}) == 1
@@ -178,8 +192,8 @@ def check(directory):
             assert "Public posting approval: approved." in diagnostic and "Public posting: enabled" in diagnostic
             assert "[owner DM] you: older private message" in diagnostic
             assert "read-only conversation; check /status ROOM" in diagnostic
-            assert "[owner DM] delivery unconfirmed (HTTP 403, event_id " in diagnostic
-            assert diagnostic.count("received a new message") == 10
+            assert "[owner DM] delivery unconfirmed (HTTP 403, binding_expired, 2026-12-22T19:00:00.000Z, event_id " in diagnostic
+            assert diagnostic.count("received a new message") == 15
             assert "[owner DM] public post status delivery: delivery unconfirmed (HTTP 403" in diagnostic
             assert sum(r.get("post", {}).get("body") == "private receipt will fail" for r in history()) == 1
         finally:

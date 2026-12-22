@@ -626,6 +626,31 @@ pub(crate) fn checked_receipt(receipt: &Value, request: &str) -> Result<()> {
                     format!("{failure}, HTTP {status}")
                 };
             }
+            if receipt["http_status"] == 403
+                && let Some(
+                    reason @ ("binding_required"
+                    | "binding_expired"
+                    | "message_write_denied"
+                    | "topic_denied"),
+                ) = receipt["denial"].as_str()
+            {
+                detail.push_str(&format!(", {reason}"));
+            }
+            if let Some(time) = receipt["failed_at"].as_str()
+                && time.len() == 24
+                && time
+                    .bytes()
+                    .zip(b"0000-00-00T00:00:00.000Z")
+                    .all(|(byte, pattern)| {
+                        if *pattern == b'0' {
+                            byte.is_ascii_digit()
+                        } else {
+                            byte == *pattern
+                        }
+                    })
+            {
+                detail.push_str(&format!(", {time}"));
+            }
             for field in ["event_id", "message_id"] {
                 if let Some(id) = receipt[field]
                     .as_str()
