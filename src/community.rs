@@ -60,7 +60,12 @@ pub async fn follow(
         );
         private.spawn(async move {
             let _slot = opts.owner_listener.lock().await;
-            crate::owner::follow(reader, &profile, &opts, &primary).await
+            if let Err(e) = crate::owner::follow(reader.clone(), &profile, &opts, &primary).await {
+                eprintln!("[owner DM] stopped: {e:#}");
+                if let Err(status) = reader.read_status().await {
+                    eprintln!("[{primary}] could not read session status: {status:#}");
+                }
+            }
         });
     } else {
         eprintln!(
@@ -77,11 +82,7 @@ pub async fn follow(
     loop {
         let (trigger, reply, candidates, allow_other_leaves) = tokio::select! {
             Some(result) = private.join_next(), if !private.is_empty() => {
-                match result {
-                    Ok(Err(e)) => eprintln!("[owner DM] stopped: {e:#}"),
-                    Err(_) => eprintln!("[owner DM] listener stopped"),
-                    _ => {}
-                }
+                if result.is_err() { eprintln!("[owner DM] listener stopped"); }
                 continue;
             }
             failure = feed.join_next() => {

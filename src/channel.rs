@@ -57,6 +57,23 @@ pub struct Channel {
     posting_control: bool,
     posting_enabled: std::sync::atomic::AtomicBool,
 }
+fn owner_status(listing: &Value) -> &'static str {
+    match listing["conversation_status"].as_str() {
+        Some("owner_pair_unavailable") => {
+            "unavailable: the server could not confirm the owner–persona pair"
+        }
+        Some("unauthorized") => "unavailable: the server rejected private session authorization",
+        Some("unsupported_conversations") => {
+            "unavailable: the server does not support private discovery"
+        }
+        Some("slow_down") => "unavailable: the server asked this session to wait",
+        Some("session_unavailable") => "unavailable: private discovery did not complete",
+        Some("discovering") => "discovering the private conversation",
+        Some("ready") => "awaiting the private stream",
+        _ => "no private conversation reported by this connector",
+    }
+}
+
 impl Channel {
     async fn handshake(bin: &Path, profile: &Path) -> Result<(Peer, bool)> {
         let (peer, _) = Peer::spawn(Command::new(bin).arg(profile), true)?;
@@ -396,7 +413,7 @@ impl Channel {
         {
             "connected"
         } else {
-            "unavailable or connecting"
+            owner_status(&listing)
         };
         let reading = if public["ready"] == true {
             "ready"
@@ -472,4 +489,22 @@ pub(crate) fn rich_args(args: &mut Value, format: Option<&str>, image: Option<Uu
         args["image_id"] = json!(id)
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod status_tests {
+    use super::*;
+    #[test]
+    fn distinguishes_private_authority_from_reader_startup() {
+        for (status, detail) in [
+            ("owner_pair_unavailable", "owner–persona pair"),
+            ("unauthorized", "rejected"),
+            ("slow_down", "wait"),
+            ("session_unavailable", "did not complete"),
+            ("discovering", "discovering"),
+            ("ready", "awaiting"),
+        ] {
+            assert!(owner_status(&json!({"conversation_status":status})).contains(detail));
+        }
+    }
 }
