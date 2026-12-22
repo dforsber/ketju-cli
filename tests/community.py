@@ -50,6 +50,7 @@ def check(directory):
             proc.stdin.write(line + "\n")
             proc.stdin.flush()
         try:
+            command("/join general")
             for room in ("alpha", "beta"):
                 wait("wait", room)
                 push(room, "ordinary " + room)
@@ -170,6 +171,8 @@ def check(directory):
             command("/quit")
             assert proc.wait(timeout=3) == 0
             diagnostic = terminal.read_text()
+            assert "--profile ROOM=PROFILE" in diagnostic
+            assert not any(r.get("join") == "general" for r in history())
             assert "[alpha] already joined" in diagnostic and "Public channel reader: ready." in diagnostic
             assert sum(r.get("admission")=="alpha" for r in history()) == 1
             assert "Public posting approval: approved." in diagnostic and "Public posting: enabled" in diagnostic
@@ -183,28 +186,34 @@ def check(directory):
             if proc.poll() is None:
                 proc.kill()
 
-    events.write_text("")
     workspace_args = [sys.argv[1], "run", "codex", "--profile-dir", str(directory), "--profile", "alpha",
                       "--mcp-bin", fixture, "--codex-bin", fixture, "--workspace", str(directory)]
-    with terminal.open("w") as log, subprocess.Popen(workspace_args, env=env, stdin=subprocess.PIPE, stderr=log, text=True) as proc:
-        try:
-            wait("dm_wait", "alpha")
-            push("alpha", "Check my workspace", private=True)
-            notice = wait("private_post", "alpha")["private_text"]
-            assert "request 1" in notice and "LOCAL_ONLY" not in notice
-            assert not any("local_denial" in row or "sent" in row for row in history())
-            proc.stdin.write("/deny 1\n")
-            proc.stdin.flush()
-            assert wait("private_post", "alpha", 2)["private_text"] == "Understood."
-            assert sum("local_denial" in r for r in history()) == 1
-            assert sum("admission" in r for r in history()) == 1
-            assert terminal.read_text().count("echo LOCAL_ONLY") == 1
-            proc.stdin.write("/quit\n")
-            proc.stdin.flush()
-            assert proc.wait(timeout=4) == 0
-        finally:
-            if proc.poll() is None:
-                proc.kill()
+    # First run an explicitly interactive thread, then resume it unattended.
+    for interactive in (True, False):
+        events.write_text("")
+        args = workspace_args + (["--", "-c", 'approval_policy="on-request"'] if interactive else [])
+        with terminal.open("w") as log, subprocess.Popen(args, env=env, stdin=subprocess.PIPE, stderr=log, text=True) as proc:
+            try:
+                wait("dm_wait", "alpha")
+                push("alpha", "Check my workspace", private=True)
+                if interactive:
+                    notice = wait("private_post", "alpha")["private_text"]
+                    assert "request 1" in notice and "LOCAL_ONLY" not in notice
+                    assert not any("local_denial" in row or "sent" in row for row in history())
+                    proc.stdin.write("/deny 1\n")
+                    proc.stdin.flush()
+                assert wait("private_post", "alpha", 2 if interactive else 1)["private_text"] == "Understood."
+                assert sum("local_denial" in r for r in history()) == 1
+                assert sum("admission" in r for r in history()) == 1
+                assert terminal.read_text().count("echo LOCAL_ONLY") == int(interactive)
+                assert ("Local decision:" in terminal.read_text()) == interactive
+                assert not any("sent" in r for r in history())
+                proc.stdin.write("/quit\n")
+                proc.stdin.flush()
+                assert proc.wait(timeout=4) == 0
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
 
 
 with tempfile.TemporaryDirectory() as work:

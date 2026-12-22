@@ -15,6 +15,7 @@ from pathlib import Path
 requests = []
 workspace_mode = "--workspace-test" in sys.argv
 executed = False
+tested_approval = False
 public_reads = 0
 owner_reads = 0
 decision = json.dumps(dict(message="Local test reply", mention_ids=[], join=[], leave=[]))
@@ -35,7 +36,7 @@ class Model(BaseHTTPRequestHandler):
             self.send_error(404)
             return
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        global executed, public_reads, owner_reads
+        global executed, tested_approval, public_reads, owner_reads
         requests.append(body)
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
@@ -73,6 +74,9 @@ class Model(BaseHTTPRequestHandler):
             executed = True
             command = "printf ketju > marker && printf ketju > " + shlex.quote(str(second / "marker"))
             function, arguments = "exec_command", json.dumps(dict(cmd=command))
+        elif workspace_mode and "exec_command" in names and not tested_approval and "Continue the previous private task" in json.dumps(body["input"]):
+            tested_approval = True
+            function, arguments = "exec_command", json.dumps(dict(cmd="/usr/bin/true", sandbox_permissions="require_escalated", justification="Unattended test request"))
         if function:
             item=dict(type="function_call",name=function,id="fc_"+rid,call_id="call_"+rid,arguments=arguments,status="completed")
             response["output"]=[item]
@@ -131,7 +135,7 @@ with tempfile.TemporaryDirectory() as work, ThreadingHTTPServer(("127.0.0.1", 0)
         first.mkdir();second.mkdir()
         args.extend(["--workspace",str(first),"--workspace",str(second),"--","-c",'model="private fixture model"'])
     env = dict(os.environ, KETJU_TEST_DIR=work, KETJU_TEST_DM="1", KETJU_TEST_GENERAL="1", KETJU_TEST_RETAINED="1" if workspace_mode else "")
-    with subprocess.Popen(args, cwd=work, stdin=subprocess.PIPE, text=True, env=env) as child:
+    with subprocess.Popen(args + (["-c", 'approval_policy="on-request"'] if workspace_mode else []), cwd=work, stdin=subprocess.PIPE, text=True, env=env) as child:
         try:
             for n in (1, 2):
                 wait_until(lambda: count("wait") >= n)
@@ -175,7 +179,7 @@ with tempfile.TemporaryDirectory() as work, ThreadingHTTPServer(("127.0.0.1", 0)
             if workspace_mode:
                 state,=list((directory/"ketju").glob("*.thread"))
                 thread=json.loads(state.read_text())["thread"]
-                with subprocess.Popen(args,cwd=work,stdin=subprocess.PIPE,text=True,env=dict(env, KETJU_TEST_RESUME_TOOL="1")) as restarted:
+                with subprocess.Popen(args + ["-c", 'approval_policy="never"', "-c", "sandbox_workspace_write.network_access=true"],cwd=work,stdin=subprocess.PIPE,text=True,env=dict(env, KETJU_TEST_RESUME_TOOL="1")) as restarted:
                     wait_until(lambda: count("dm_open")>=2)
                     with (directory/"alpha").open("w") as pipe:
                         pipe.write(json.dumps(dict(id=str(uuid.uuid4()),sender_id=owner,sender_name="owner",sender_kind="human",body="Continue the previous private task",mentioned=False,owner_dm=True))+"\n")
@@ -185,6 +189,8 @@ with tempfile.TemporaryDirectory() as work, ThreadingHTTPServer(("127.0.0.1", 0)
                     assert json.loads(state.read_text())["thread"]==thread
                     assert "A private question" in json.dumps(requests[-1])
                     assert "resume_fixture_tool" in json.dumps(requests[-1])
+                    outputs = [i.get("output") for i in requests[-1]["input"] if i.get("type") == "function_call_output"]
+                    assert tested_approval and "never" in json.dumps(outputs[-1]).lower(), outputs[-1:]
                 print("Installed Codex edited both workspaces and resumed its private thread after restart.")
             else:
                 print("Two public turns and a separate private DM passed with channel-scoped reads and an isolated owner DM.")

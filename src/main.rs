@@ -99,7 +99,7 @@ impl Community {
         let p = self
             .configured
             .get(room)
-            .context("unknown configured room")?
+            .context("room is not configured for this run; start Ketju with --profile ROOM=PROFILE using that room's assignment")?
             .clone();
         let lock = profile::session_lock(&self.dir, &p)?;
         let generation = Uuid::new_v4();

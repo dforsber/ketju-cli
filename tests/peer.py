@@ -197,13 +197,18 @@ def model():
         method, p, rid = msg["method"], msg["params"], msg["id"]
         if method == "initialize":
             output(dict(id=rid, result={}))
-        elif method == "thread/start":
+        elif method == "config/read":
+            explicit = 'approval_policy="on-request"' in sys.argv
+            output(dict(id=rid, result=dict(config={"approval_policy": "on-request" if explicit else None})))
+        elif method in ("thread/start", "thread/resume"):
             if p.get("sandbox") == "workspace-write":
-                assert p["approvalPolicy"] == "on-request" and p["approvalsReviewer"] == "user"
+                expected = "on-request" if 'approval_policy="on-request"' in sys.argv else "never"
+                assert p["approvalPolicy"] == expected and p["approvalsReviewer"] == "user"
                 instructions = p["developerInstructions"]
                 assert "Answer conversational questions directly" in instructions
                 assert "posting_permission" in instructions and "next_owner_activity" in instructions
-                output(dict(id=rid, result=dict(thread=dict(id=thread))))
+                thread = p.get("threadId", thread)
+                output(dict(id=rid, result=dict(thread=dict(id=thread), approvalPolicy=expected)))
                 continue
             assert p["isolatedDynamicTools"] and [t["name"] for t in p["dynamicTools"]] in ([], ["read_channel_context"]) and p["approvalPolicy"] == "never"
             record(thread=thread)
@@ -218,6 +223,12 @@ def model():
                                         command="echo LOCAL_ONLY", commandActions=[dict(command="echo LOCAL_ONLY")])))
                 decision = json.loads(next(sys.stdin))
                 assert decision["id"] == "local-approval" and decision["result"]["decision"] == "decline"
+                if expected == "never":
+                    for kind in ("fileChange", "permissions"):
+                        output(dict(id=kind, method="item/"+kind+"/requestApproval",
+                                    params=dict(threadId=thread, turnId=turn, permissions={"network": {"enabled": True}})))
+                        result = json.loads(next(sys.stdin))["result"]
+                        assert result == ({"decision": "decline"} if kind == "fileChange" else {"permissions": {}, "scope": "turn"})
                 record(local_denial=True)
                 output(dict(method="item/completed", params=dict(threadId=thread, turnId=turn,
                             item=dict(type="agentMessage", phase="final_answer", text="Understood."))))

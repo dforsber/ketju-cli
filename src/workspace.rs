@@ -92,8 +92,8 @@ impl Workspace {
             json!({"filename":path.file_name().and_then(|n|n.to_str()).context("invalid image filename")?,"data":STANDARD.encode(bytes)}),
         )
     }
-    pub fn params(&self) -> Value {
-        json!({"cwd":self.roots[0], "runtimeWorkspaceRoots":self.roots, "sandbox":"workspace-write", "approvalPolicy":"on-request", "approvalsReviewer":"user"})
+    pub fn params(&self, approval_policy: &Value) -> Value {
+        json!({"cwd":self.roots[0], "runtimeWorkspaceRoots":self.roots, "sandbox":"workspace-write", "approvalPolicy":approval_policy, "approvalsReviewer":"user"})
     }
     pub fn state_path(&self, dir: &Path, p: &Profile, dm: Uuid) -> PathBuf {
         use std::{
@@ -146,8 +146,12 @@ impl Workspace {
         &self,
         method: &str,
         params: &Value,
+        local_review: bool,
         notify: impl FnOnce(u64),
     ) -> Result<Value> {
+        if !local_review {
+            return Ok(approval_response(method, params, false));
+        }
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         self.approvals.lock().unwrap().insert(id, tx);
@@ -185,10 +189,13 @@ impl Workspace {
         eprintln!("Local decision: /allow {id} or /deny {id}");
         notify(id);
         let allowed = rx.await.unwrap_or(false);
-        Ok(if method == "item/permissions/requestApproval" {
-            json!({"permissions":if allowed { params["permissions"].clone() } else {json!({})}, "scope":"turn"})
-        } else {
-            json!({"decision":if allowed {"accept"} else {"decline"}})
-        })
+        Ok(approval_response(method, params, allowed))
+    }
+}
+fn approval_response(method: &str, params: &Value, allowed: bool) -> Value {
+    if method == "item/permissions/requestApproval" {
+        json!({"permissions":if allowed { params["permissions"].clone() } else {json!({})}, "scope":"turn"})
+    } else {
+        json!({"decision":if allowed {"accept"} else {"decline"}})
     }
 }

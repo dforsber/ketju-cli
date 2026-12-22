@@ -12,6 +12,7 @@ pub struct Coding {
     events: mpsc::Receiver<Value>,
     thread: Uuid,
     resumed: bool,
+    local_review: bool,
     resume_guidance: Option<String>,
 }
 fn tools() -> Value {
@@ -48,7 +49,19 @@ impl Coding {
         let (peer, events) = Peer::coding(&mut command)?;
         peer.call("initialize",json!({"clientInfo":{"name":"ketju","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}})).await?;
         peer.notify("initialized").await?;
-        let mut params = w.params();
+        // Let Codex resolve its native configuration, including passthrough -c
+        // options. Apply the result explicitly on resume, too: older threads
+        // can retain the approval policy they were originally started with.
+        let settings = peer.call("config/read", json!({"cwd":w.roots[0]})).await?;
+        let config = settings["config"]
+            .as_object()
+            .context("missing Codex configuration")?;
+        let default_policy = json!("never");
+        let policy = config
+            .get("approval_policy")
+            .filter(|p| !p.is_null())
+            .unwrap_or(&default_policy);
+        let mut params = w.params(policy);
         let instructions = format!(
             "Your handle is @{}.\n{}\nConnector operations advertised at connection: {}. Ketju uses next_owner_activity after opening this DM.\n{}\nOperator persona instructions: {}",
             p.handle,
@@ -75,23 +88,29 @@ impl Coding {
             saved.is_none_or(|id| id == thread),
             "Codex resumed a different thread"
         );
+        let effective = result
+            .get("approvalPolicy")
+            .context("missing effective Codex approval policy")?;
+        let local_review = policy != "never" && effective != "never";
         if saved.is_none() {
             w.save(&path, thread)?
         }
         eprintln!(
-            "[owner DM · workspace] {} thread {thread} in {}",
+            "[owner DM · workspace] {} thread {thread} in {} (terminal approvals {})",
             if saved.is_some() {
                 "resumed"
             } else {
                 "started"
             },
-            w.roots[0].display()
+            w.roots[0].display(),
+            if local_review { "enabled" } else { "off" }
         );
         Ok(Self {
             peer,
             events,
             thread,
             resumed: saved.is_some(),
+            local_review,
             resume_guidance: saved.map(|_| instructions),
         })
     }
@@ -155,7 +174,7 @@ impl Coding {
                         | "item/fileChange/requestApproval"
                         | "item/permissions/requestApproval" => {
                             let fi = crate::owner::finnish(message);
-                            Some(owner.workspace.approve(method, args, |id| {
+                            Some(owner.workspace.approve(method, args, self.local_review, |id| {
                                 let notice = if fi {
                                     format!("Tämä toiminto tarvitsee hyväksyntäsi. Tarkista pyyntö {id} Ketju-päätteessä.")
                                 } else {
