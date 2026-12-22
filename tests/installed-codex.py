@@ -16,6 +16,7 @@ requests = []
 workspace_mode = "--workspace-test" in sys.argv
 executed = False
 read_context = False
+owner_reads = 0
 decision = json.dumps(dict(message="Local test reply", mention_ids=[], join=[], leave=[]))
 
 
@@ -34,7 +35,7 @@ class Model(BaseHTTPRequestHandler):
             self.send_error(404)
             return
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        global executed, read_context
+        global executed, read_context, owner_reads
         requests.append(body)
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
@@ -54,7 +55,11 @@ class Model(BaseHTTPRequestHandler):
         ]
         names = [t.get("name") for t in body.get("tools", [])]
         function = None
-        if names == ["read_channel_context"] and not read_context:
+        owner_reader = any(t.get("name") == "read_channel_context" and "room" in t.get("parameters", {}).get("properties", {}) for t in body.get("tools", []))
+        if owner_reader and owner_reads < 2:
+            function, arguments = "read_channel_context", json.dumps({"room": "#alpha" if owner_reads == 0 else "unassigned"})
+            owner_reads += 1
+        elif names == ["read_channel_context"] and not read_context:
             read_context = True
             function, arguments = "read_channel_context", "{}"
         elif workspace_mode and "exec_command" in names and not executed:
@@ -62,12 +67,12 @@ class Model(BaseHTTPRequestHandler):
             command = "printf ketju > marker && printf ketju > " + shlex.quote(str(second / "marker"))
             function, arguments = "exec_command", json.dumps(dict(cmd=command))
         if function:
-            item=dict(type="function_call",name=function,id="fc_test",call_id="call_test",arguments=arguments,status="completed")
+            item=dict(type="function_call",name=function,id="fc_"+rid,call_id="call_"+rid,arguments=arguments,status="completed")
             response["output"]=[item]
             events=[
                 ("response.created",dict(response=dict(response,status="in_progress",output=[]))),
                 ("response.output_item.added",dict(output_index=0,item=dict(item,arguments="",status="in_progress"))),
-                ("response.function_call_arguments.delta",dict(output_index=0,item_id="fc_test",delta=arguments)),
+                ("response.function_call_arguments.delta",dict(output_index=0,item_id=item["id"],delta=arguments)),
                 ("response.output_item.done",dict(output_index=0,item=item)),
                 ("response.completed",dict(response=response)),
             ]
@@ -118,8 +123,8 @@ with tempfile.TemporaryDirectory() as work, ThreadingHTTPServer(("127.0.0.1", 0)
     if workspace_mode:
         first.mkdir();second.mkdir()
         args.extend(["--workspace",str(first),"--workspace",str(second),"--","-c",'model="private fixture model"'])
-    with subprocess.Popen(args, cwd=work, stdin=subprocess.PIPE, text=True,
-                          env=dict(os.environ, KETJU_TEST_DIR=work, KETJU_TEST_DM="1")) as child:
+    env = dict(os.environ, KETJU_TEST_DIR=work, KETJU_TEST_DM="1", KETJU_TEST_RETAINED="1" if workspace_mode else "")
+    with subprocess.Popen(args, cwd=work, stdin=subprocess.PIPE, text=True, env=env) as child:
         try:
             for n in (1, 2):
                 wait_until(lambda: count("wait") >= n)
@@ -135,11 +140,15 @@ with tempfile.TemporaryDirectory() as work, ThreadingHTTPServer(("127.0.0.1", 0)
             assert read_context and "history in alpha" in json.dumps([i for i in requests[1]["input"] if i.get("type") == "function_call_output"])
             if workspace_mode:
                 assert all([t.get("name") for t in r["tools"]]==["read_channel_context"] for r in requests[:3])
+                assert "retained history in alpha" in json.dumps(requests) and "deleted fixture text" not in json.dumps(requests)
                 assert requests[-1]["model"]=="private fixture model"
                 assert (first/"marker").read_text()==(second/"marker").read_text()=="ketju"
             else:
-                assert len(requests)==4 and not requests[-1].get("tools")
+                assert len(requests)==6 and [t.get("name") for t in requests[-1]["tools"]]==["read_channel_context"]
                 assert all([t.get("name") for t in r["tools"]]==["read_channel_context"] for r in requests[:3])
+            assert owner_reads == 2
+            private_outputs = json.dumps([i for r in requests[3:] for i in r["input"] if i.get("type") == "function_call_output"])
+            assert "history in alpha" in private_outputs and ("unavailable" in private_outputs.lower() or "no active listener" in private_outputs)
             assert "channel_message" in json.dumps(requests[0]["input"])
             assert "Deployment help requested" not in json.dumps(requests[-1]), "public context in private turn"
             child.stdin.write("/quit\n")
@@ -148,7 +157,7 @@ with tempfile.TemporaryDirectory() as work, ThreadingHTTPServer(("127.0.0.1", 0)
             if workspace_mode:
                 state,=list((directory/"ketju").glob("*.thread"))
                 thread=json.loads(state.read_text())["thread"]
-                with subprocess.Popen(args,cwd=work,stdin=subprocess.PIPE,text=True,env=dict(os.environ,KETJU_TEST_DIR=work,KETJU_TEST_DM="1")) as restarted:
+                with subprocess.Popen(args,cwd=work,stdin=subprocess.PIPE,text=True,env=env) as restarted:
                     wait_until(lambda: count("dm_open")>=2)
                     with (directory/"alpha").open("w") as pipe:
                         pipe.write(json.dumps(dict(id=str(uuid.uuid4()),sender_id=owner,sender_name="owner",sender_kind="human",body="Continue the previous private task",mentioned=False,owner_dm=True))+"\n")

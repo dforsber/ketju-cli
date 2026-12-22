@@ -109,11 +109,17 @@ def mcp(path):
                         if room == "beta":
                             # Delay history indefinitely. Live turns must keep flowing.
                             continue
-                        data = dict(messages=[dict(id=str(uuid.uuid4()), sender_id=profile["owner"], body=f"@buddy old history in {room}")])
+                        rows = [] if os.environ.get("KETJU_TEST_RETAINED") else [dict(id=str(uuid.uuid4()), sender_id=profile["owner"], body=f"@buddy old history in {room}")]
+                        data = dict(channel_id=channel, messages=rows)
                     elif name == "read_channel_history":
-                        assert args["channel_id"] == dm
-                        data = dict(channel_id=dm, messages=[dict(id=str(uuid.uuid4()), sender_id=profile["owner"], body="older private message")])
-                        record(private_history=room)
+                        if args["channel_id"] == dm:
+                            data = dict(channel_id=dm, messages=[dict(id=str(uuid.uuid4()), sender_id=profile["owner"], body="older private message")])
+                            record(private_history=room)
+                        else:
+                            assert args["channel_id"] == channel and os.environ.get("KETJU_TEST_RETAINED")
+                            data = dict(channel_id=channel, messages=[
+                                dict(id=str(uuid.uuid4()), sender_id=profile["owner"], body="deleted fixture text", removed=True),
+                                dict(id=str(uuid.uuid4()), sender_id=profile["owner"], body=f"retained history in {room}")])
                     elif name == "send_messages":
                         assert args["channel_id"] == channel
                         post, = args["messages"]

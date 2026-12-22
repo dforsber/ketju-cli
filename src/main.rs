@@ -123,6 +123,7 @@ impl Community {
     }
     fn leave(&mut self, room: &str) {
         if let Some(joined) = self.active.remove(room) {
+            self.opts.live_rooms.remove(room);
             joined.abort.abort();
             self.update_rooms();
             eprintln!("[{room}] left");
@@ -166,7 +167,23 @@ impl Community {
                     );
                 }
             }
-            "/join" => self.join(room)?,
+            "/join" => {
+                let room = room.strip_prefix('#').unwrap_or(room);
+                if self.active.contains_key(room) {
+                    if self.opts.live_rooms.get(room).is_ok() {
+                        eprintln!("[{room}] already joined; checking the existing MCP connection");
+                        self.active[room]
+                            .commands
+                            .try_send(Input::ReadStatus)
+                            .map_err(|_| anyhow::anyhow!("room is busy or disconnected"))?;
+                    } else {
+                        eprintln!("[{room}] connection in progress");
+                    }
+                } else {
+                    self.join(room)?;
+                    eprintln!("[{room}] connecting");
+                }
+            }
             "/leave" => self.leave(room),
             "/ask" | "/say" | "/approve" | "/status" | "/inbox" => {
                 let joined = self.active.get(room).context("join that room first")?;
@@ -268,6 +285,7 @@ async fn main() -> Result<()> {
         workspace: workspace::Workspace::new(workspaces)?,
         joined: Default::default(),
         owner_listener: Default::default(),
+        live_rooms: Default::default(),
         profile_dir: dir.clone(),
         initiative,
         mcp: mcp_bin.unwrap_or_else(|| {
@@ -319,6 +337,7 @@ async fn main() -> Result<()> {
                 if let Some(Ok((name, generation, result))) = done {
                     if app.active.get(&name).is_some_and(|r| r.generation == generation) {
                         app.active.remove(&name);
+                        app.opts.live_rooms.remove(&name);
                         app.update_rooms();
                     }
                     if let Err(e) = result {

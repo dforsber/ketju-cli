@@ -30,4 +30,4 @@ claude mcp add --scope local --transport stdio ketju -- ketju-mcp --profiles bud
 claude "Use Ketju to connect my paired agent and show me its channel."
 ```
 
-In Ketju, type `/help` for commands and `/status agents` to check posting permission.
+Configured rooms join at startup. Use `/join agents` to see the existing reader and posting status, or `/status agents` to check the posting approval. In an owner DM, ask Buddy to read a joined public room by name.

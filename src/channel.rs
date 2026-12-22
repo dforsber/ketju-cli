@@ -245,7 +245,18 @@ impl Channel {
             .as_array()
             .context("missing retained messages")?;
         ensure!(messages.len() <= 16, "invalid history page");
-        Ok((messages.iter().rev().map(|m|json!({"id":m["id"],"sender_id":m["sender_id"],"body":m["body"].as_str().unwrap_or("").chars().take(4000).collect::<String>()})).collect(),page["next"].clone()))
+        let rows = messages
+            .iter()
+            .rev()
+            .filter(|m| m["deleted"] != true && m["removed"] != true)
+            .map(|m| {
+                json!({
+                    "id": m["id"], "sender_id": m["sender_id"], "thread_root": m["thread_root"],
+                    "body": m["body"].as_str().unwrap_or("").chars().take(4000).collect::<String>()
+                })
+            })
+            .collect();
+        Ok((rows, page["next"].clone()))
     }
     pub(crate) async fn context(&self, id: Uuid, wait_ms: u32) -> Result<Vec<Value>> {
         let page = self
@@ -359,6 +370,10 @@ impl Channel {
         {
             eprintln!("Public posting approval: {e:#}");
         }
+        self.read_status().await
+    }
+
+    pub async fn read_status(&self) -> Result<()> {
         let listing = self.tool("list_conversations", json!({})).await?;
         let rooms = listing["conversations"]
             .as_array()
@@ -383,6 +398,12 @@ impl Channel {
         } else {
             "unavailable or connecting"
         };
+        let reading = if public["ready"] == true {
+            "ready"
+        } else {
+            "unavailable or connecting"
+        };
+        eprintln!("Public channel reader: {reading}.");
         eprintln!("Public posting: {posting}. Owner DM stream: {owner}.");
         Ok(())
     }

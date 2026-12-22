@@ -9,6 +9,7 @@ pub struct Options {
     pub workspace: Option<crate::workspace::Workspace>,
     pub rooms: Vec<String>,
     pub joined: std::sync::Mutex<std::collections::BTreeSet<String>>,
+    pub live_rooms: crate::codex::LiveRooms,
     pub mcp: PathBuf,
     pub profile_dir: PathBuf,
     pub owner_listener: tokio::sync::Mutex<()>,
@@ -21,6 +22,7 @@ pub enum Input {
     Say(String),
     Posting,
     Status,
+    ReadStatus,
     Inbox,
 }
 pub struct Membership {
@@ -39,6 +41,7 @@ pub async fn follow(
     generation: Uuid,
 ) -> Result<()> {
     let channel = Channel::connect(&opts.mcp, &opts.profile_dir, &profile).await?;
+    opts.live_rooms.register(&alias, &channel);
     let schedule =
         crate::schedule::Schedule::open(&opts.profile_dir, &profile, channel.id, channel.clone())?;
     let inbox = Arc::new(crate::inbox::Inbox::default());
@@ -49,10 +52,15 @@ pub async fn follow(
     // A public room and its private conversation progress independently.
     let mut private = JoinSet::new();
     if channel.owner_activity {
-        let (reader, profile, opts) = (channel.clone(), profile.clone(), opts.clone());
+        let (reader, profile, opts, primary) = (
+            channel.clone(),
+            profile.clone(),
+            opts.clone(),
+            alias.clone(),
+        );
         private.spawn(async move {
             let _slot = opts.owner_listener.lock().await;
-            crate::owner::follow(reader, &profile, &opts).await
+            crate::owner::follow(reader, &profile, &opts, &primary).await
         });
     } else {
         eprintln!(
@@ -99,6 +107,10 @@ pub async fn follow(
             }
             cmd = commands.recv() => match cmd {
                 None => return Ok(()),
+                Some(Input::ReadStatus) => {
+                    if let Err(e) = channel.read_status().await { eprintln!("[{alias}] {e:#}"); }
+                    continue;
+                }
                 Some(Input::Status) => {
                     if let Err(e) = channel.status().await { eprintln!("[{alias}] {e:#}"); }
                     continue;
@@ -162,8 +174,7 @@ pub async fn follow(
                 &opts.codex_args,
                 &profile.handle,
                 profile.instructions.as_deref(),
-                false,
-                Some(channel.clone()),
+                crate::codex::ReadScope::Room(channel.clone()),
             )
             .await
             {

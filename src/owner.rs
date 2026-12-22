@@ -66,7 +66,12 @@ pub async fn show_inbox(channel: &Channel, profile: &Profile) -> Result<()> {
     Ok(())
 }
 
-pub async fn follow(channel: Arc<Channel>, profile: &Profile, opts: &Options) -> Result<()> {
+pub async fn follow(
+    channel: Arc<Channel>,
+    profile: &Profile,
+    opts: &Options,
+    primary: &str,
+) -> Result<()> {
     let _lock = owner_lock(&opts.profile_dir, profile)?;
     let binding = channel.tool("open_owner_activity", json!({})).await?;
     let dm: Uuid = serde_json::from_value(binding["channel_id"].clone())?;
@@ -150,6 +155,8 @@ pub async fn follow(channel: Arc<Channel>, profile: &Profile, opts: &Options) ->
                             profile,
                             id: dm,
                             workspace,
+                            primary,
+                            rooms: &opts.live_rooms,
                             schedule: &schedule,
                         },
                     )
@@ -173,8 +180,10 @@ pub async fn follow(channel: Arc<Channel>, profile: &Profile, opts: &Options) ->
                     &opts.codex_args,
                     &profile.handle,
                     profile.instructions.as_deref(),
-                    true,
-                    None,
+                    crate::codex::ReadScope::Owner {
+                        rooms: opts.live_rooms.clone(),
+                        primary: primary.to_owned(),
+                    },
                 )
                 .await
                 {
@@ -185,7 +194,7 @@ pub async fn follow(channel: Arc<Channel>, profile: &Profile, opts: &Options) ->
                     }
                 }
             }
-            let input = json!({"room":"owner_dm","recent_private_context":context,"event":{"owner_dm":message}});
+            let input = json!({"room":"owner_dm","primary_public_room":primary,"joined_public_rooms":opts.live_rooms.names(),"recent_private_context":context,"event":{"owner_dm":message}});
             let decision = match model
                 .as_mut()
                 .expect("private thread started")

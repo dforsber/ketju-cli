@@ -57,6 +57,7 @@ def check(directory):
             locked = subprocess.run(args, env=env, capture_output=True, timeout=4)
             assert locked.returncode != 0 and b"already follows" in locked.stderr
             assert not any("sent" in r for r in history())
+            command("/join #alpha")
             command("/status alpha")
             wait("permission_status", "alpha")
             command("/inbox alpha")
@@ -133,6 +134,8 @@ def check(directory):
             command("/quit")
             assert proc.wait(timeout=3) == 0
             diagnostic = terminal.read_text()
+            assert "[alpha] already joined" in diagnostic and "Public channel reader: ready." in diagnostic
+            assert sum(r.get("admission")=="alpha" for r in history()) == 1
             assert "Public posting approval: approved." in diagnostic and "Public posting: enabled" in diagnostic
             assert "[owner DM] you: older private message" in diagnostic
             assert "read-only conversation; check /status ROOM" in diagnostic
