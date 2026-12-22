@@ -42,14 +42,20 @@ class Model(BaseHTTPRequestHandler):
         self.end_headers()
         rid = "resp_" + uuid.uuid4().hex
         mid = "msg_" + uuid.uuid4().hex
+        # The real app-server must offer publication only on the current owner's explicit task.
+        shape = body.get("text", {}).get("format", {}).get("schema", {})
+        publication = "public_post" in shape.get("required", [])
+        if publication:
+            assert "https://example.org/demo.mp4" in json.dumps(body["input"])
+        output = json.dumps(dict(message=None, public_post="https://example.org/demo.mp4", mention_ids=[], join=[], leave=[])) if publication else decision
         item = dict(type="message", role="assistant", id=mid, status="completed", phase="final_answer",
-                    content=[dict(type="output_text", text=decision, annotations=[])])
+                    content=[dict(type="output_text", text=output, annotations=[])])
         response = dict(id=rid, object="response", model="local", status="completed", output=[item],
                         usage=dict(input_tokens=10, output_tokens=10, total_tokens=20))
         events = [
             ("response.created", dict(response=dict(response, status="in_progress", output=[]))),
             ("response.output_item.added", dict(output_index=0, item=dict(item, status="in_progress", content=[]))),
-            ("response.output_text.delta", dict(output_index=0, content_index=0, item_id=mid, delta=decision)),
+            ("response.output_text.delta", dict(output_index=0, content_index=0, item_id=mid, delta=output)),
             ("response.output_item.done", dict(output_index=0, item=item)),
             ("response.completed", dict(response=response)),
         ]
@@ -136,7 +142,7 @@ with tempfile.TemporaryDirectory() as work, ThreadingHTTPServer(("127.0.0.1", 0)
             wait_until(lambda: count("dm_wait") >= 1)
             with (directory / "alpha").open("w") as pipe:
                 pipe.write(json.dumps(dict(id=str(uuid.uuid4()), sender_id=owner, sender_name="visitor",
-                                           sender_kind="human", body="A private question", mentioned=False, owner_dm=True)) + "\n")
+                                           sender_kind="human", body="A private question about this public demo link: https://example.org/demo.mp4", mentioned=False, owner_dm=True)) + "\n")
             wait_until(lambda: count("private_post") == 1)
             assert public_reads == 2 and "history in alpha" in json.dumps([i for i in requests[1]["input"] if i.get("type") == "function_call_output"])
             assert "general reader fixture" in json.dumps([i for i in requests[2]["input"] if i.get("type") == "function_call_output"])
@@ -153,6 +159,14 @@ with tempfile.TemporaryDirectory() as work, ThreadingHTTPServer(("127.0.0.1", 0)
             assert "history in alpha" in private_outputs and "general reader fixture" in private_outputs and ("unavailable" in private_outputs.lower() or "no active listener" in private_outputs)
             assert "channel_message" in json.dumps(requests[0]["input"])
             assert "Deployment help requested" not in json.dumps(requests[-1]), "public context in private turn"
+            with (directory / "alpha").open("w") as pipe:
+                pipe.write(json.dumps(dict(id=str(uuid.uuid4()), sender_id=owner, sender_name="owner", sender_kind="human",
+                                           body="Laitatko nämä mediat myös alpha kanavalle", mentioned=False, owner_dm=True))+"\n")
+            wait_until(lambda: count("private_post")==2)
+            records = [json.loads(row) for row in events.read_text().splitlines()]
+            public = [r["post"] for r in records if r.get("sent")=="alpha" and r["post"]["body"]=="https://example.org/demo.mp4"]
+            assert len(public)==1 and "reply_to" not in public[0]
+            assert [r["private_text"] for r in records if "private_text" in r][-1]=="Viesti lähetetty kanavalle #alpha."
             child.stdin.write("/quit\n")
             child.stdin.flush()
             assert child.wait(timeout=4) == 0
@@ -163,7 +177,7 @@ with tempfile.TemporaryDirectory() as work, ThreadingHTTPServer(("127.0.0.1", 0)
                     wait_until(lambda: count("dm_open")>=2)
                     with (directory/"alpha").open("w") as pipe:
                         pipe.write(json.dumps(dict(id=str(uuid.uuid4()),sender_id=owner,sender_name="owner",sender_kind="human",body="Continue the previous private task",mentioned=False,owner_dm=True))+"\n")
-                    wait_until(lambda: count("private_post")==2)
+                    wait_until(lambda: count("private_post")==3)
                     assert json.loads(state.read_text())["thread"]==thread
                     assert "A private question" in json.dumps(requests[-1])
                     restarted.stdin.write("/quit\n");restarted.stdin.flush()

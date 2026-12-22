@@ -104,20 +104,11 @@ impl Community {
         let lock = profile::session_lock(&self.dir, &p)?;
         let generation = Uuid::new_v4();
         let (commands, rx) = mpsc::channel(16);
-        let command_handle = commands.downgrade();
         let name = room.to_owned();
         let opts = self.opts.clone();
         let changes = self.changes.clone();
         let abort = self.tasks.spawn(async move {
-            let result = community::follow(
-                name.clone(),
-                p,
-                opts,
-                (rx, command_handle),
-                changes,
-                generation,
-            )
-            .await;
+            let result = community::follow(name.clone(), p, opts, rx, changes, generation).await;
             (name, generation, result)
         });
         self.active.insert(

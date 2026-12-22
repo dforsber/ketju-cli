@@ -210,16 +210,17 @@ def model():
             output(dict(id=rid, result=dict(turn=dict(id=turn))))
             decision = dict(message=None, mention_ids=[], join=[], leave=[])
             if "owner_dm" in event:
-                if event["owner_dm"]["body"] == "schedule ten":
+                if data.get("owner_public_destination") == "alpha":
+                    assert "public_post" in p["outputSchema"]["required"]
+                    decision["public_post"] = ("https://example.org/demo.mp4" if event["owner_dm"]["body"].startswith("Laitatko") else "Welcome, everyone!")
+                    if event["owner_dm"]["body"] == "Share this private download in #alpha":
+                        decision["public_post"] = "https://example.org/private.mp4?X-Amz-Signature=synthetic"
+                elif event["owner_dm"]["body"] == "schedule ten":
                     plan = p["outputSchema"]["properties"]["schedule"]["anyOf"][0]
                     assert plan["properties"]["messages"]["minItems"] == 1
                     decision.update(message="should never be sent",schedule=dict(delay_seconds=0,interval_seconds=5,messages=[]))
                 else:
                     decision.update(message="private answer " + event["owner_dm"]["body"], leave=["alpha"], join=["beta"])
-            elif "public_post_request" in event:
-                assert data["room"] != "owner_dm" and "recent_private_context" not in data
-                assert event["public_post_request"] == "a welcome message"
-                decision.update(message="Welcome, everyone!", leave=["alpha"])
             elif "schedule_correction" in event:
                 assert "empty" in event["schedule_correction"]["validation_error"]
                 decision.update(schedule=dict(delay_seconds=0,interval_seconds=5,messages=[f"haiku {n+1}" for n in range(10)]))
@@ -233,7 +234,10 @@ def model():
                 row = event["mention"]
                 if row["body"].endswith("slow"):
                     time.sleep(0.6)
-                decision.update(message="Hi @visitor, " + row["body"], mention_ids=[row["sender_id"]])
+                if row["body"] == "@buddy publish outside this thread":
+                    decision.update(message="Standalone announcement", reply_to="channel")
+                else:
+                    decision.update(message="Hi @visitor, " + row["body"], mention_ids=[row["sender_id"]])
             elif "thread_reply" in event:
                 decision["message"] = "Thread follow-up."
             elif event.get("channel_message", {}).get("body") == "question after introduction":

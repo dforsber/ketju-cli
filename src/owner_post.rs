@@ -1,20 +1,11 @@
-//! Only an explicit instruction in a new, authenticated owner DM can cross
-//! into a public room. The public composer gets the selected task by itself.
-use crate::{channel::Channel, codex::LiveRooms, community::Input, owner::reply, profile};
-use anyhow::{Context, Result, ensure};
-use tokio::sync::oneshot;
+//! Route a fresh owner's explicit public post through the named joined room.
+use crate::{channel::Channel, codex::LiveRooms, owner::reply, profile};
 
-#[derive(Debug, PartialEq)]
-pub enum Content {
-    Verbatim(String),
-    Compose(String),
-}
 #[derive(Debug, PartialEq)]
 pub struct Request {
     pub room: String,
-    pub content: Content,
+    pub text: String,
 }
-
 fn command<'a>(input: &'a str, prefixes: &[&str]) -> Option<&'a str> {
     prefixes.iter().find_map(|prefix| {
         let start = input.get(..prefix.len())?;
@@ -34,7 +25,7 @@ pub fn parse(input: &str) -> Option<Request> {
             .split_once(char::is_whitespace)?;
         return profile::name(room).then_some(Request {
             room: room.to_owned(),
-            content: Content::Verbatim(text.trim().to_owned()),
+            text: text.trim().to_owned(),
         });
     }
     let line = command(line, &["could you", "can you", "please", "voisitko"]).unwrap_or(line);
@@ -58,30 +49,111 @@ pub fn parse(input: &str) -> Option<Request> {
         let room = named.strip_prefix('#')?;
         return profile::name(room).then_some(Request {
             room: room.to_owned(),
-            content: Content::Verbatim(text.trim().to_owned()),
+            text: text.trim().to_owned(),
         });
     }
-    // A single imperative ending in a named destination requests a new
-    // public composition. Other sentences and quoted history stay private.
-    let (task, dest) = rest.trim_end_matches(['?', '.', '!']).rsplit_once(" #")?;
-    let (task, preposition) = task.rsplit_once(' ')?;
-    if !matches!(preposition, "in" | "to" | "on" | "kanavalle")
-        || !profile::name(dest)
-        || task.trim().is_empty()
-        || task.contains(['#', '\n', '\r', '.', '?', '!', ';', ':'])
-    {
+    None
+}
+
+/// Keep the destination outside the model. Recognize publication requests in a
+/// fresh owner message and require exactly one named, already joined room.
+pub fn named_destination(input: &str, joined: &[String]) -> Option<String> {
+    let lowercase = input.trim().to_lowercase();
+    let words: Vec<_> = lowercase
+        .split(|c: char| !c.is_alphanumeric() && !matches!(c, '#' | '_' | '-'))
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut lead = words.as_slice();
+    for prefix in [
+        &["could", "you"][..],
+        &["can", "you"],
+        &["would", "you"],
+        &["voisitko"],
+        &["kan", "du"],
+    ] {
+        if let Some(rest) = lead.strip_prefix(prefix) {
+            lead = rest;
+            break;
+        }
+    }
+    if lead.first() == Some(&"please") {
+        lead = &lead[1..];
+    }
+    if !matches!(
+        lead.first().copied(),
+        Some(
+            "post"
+                | "send"
+                | "share"
+                | "publish"
+                | "write"
+                | "forward"
+                | "laita"
+                | "laitatko"
+                | "laittaa"
+                | "lähetä"
+                | "lähetätkö"
+                | "lähettää"
+                | "jaa"
+                | "jaatko"
+                | "jakaa"
+                | "julkaise"
+                | "kirjoita"
+                | "kirjoitatko"
+                | "kirjoittaa"
+                | "skicka"
+                | "dela"
+                | "skriv"
+                | "publicera"
+        )
+    ) {
         return None;
     }
-    Some(Request {
-        room: dest.to_owned(),
-        content: Content::Compose(task.trim().to_owned()),
-    })
+    let mut named = None;
+    for (i, &word) in words.iter().enumerate() {
+        let tagged = word.strip_prefix('#');
+        let bare = tagged.unwrap_or(word);
+        let suffix = bare
+            .strip_suffix("-kanavalle")
+            .filter(|room| !room.is_empty());
+        let room = suffix.unwrap_or(bare);
+        let adjacent = i > 0 && words[i - 1] == "kanavalle"
+            || matches!(
+                words.get(i + 1),
+                Some(&"kanavalle" | &"-kanavalle" | &"channel" | &"kanalen")
+            );
+        if tagged.is_some() || suffix.is_some() || adjacent && joined.iter().any(|r| r == room) {
+            let alias = joined.iter().find(|r| r.as_str() == room)?;
+            if named.is_some_and(|prior| prior != alias) {
+                return None;
+            }
+            named = Some(alias);
+        }
+    }
+    named.cloned()
+}
+
+// A generated public post can share ordinary links. Signed object URLs carry
+// private download access even if the model presents them as ordinary media.
+pub fn has_private_download(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "x-amz-signature=",
+        "x-amz-credential=",
+        "x-amz-security-token=",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
 }
 
 impl Request {
     pub async fn publish(self, rooms: &LiveRooms, private: &Channel, finnish: bool) {
         let room = &self.room;
-        let notice = match self.send(rooms).await {
+        let sent = match rooms.get(room) {
+            Ok(channel) => channel.post(&self.text, None, &[]).await,
+            Err(error) => Err(error),
+        };
+        let notice = match sent {
             Ok(()) => {
                 eprintln!("[{room}] owner-requested public message accepted");
                 if finnish {
@@ -103,21 +175,6 @@ impl Request {
             eprintln!("[owner DM] public post status delivery: {e:#}; no retry");
         }
     }
-
-    async fn send(&self, rooms: &LiveRooms) -> Result<()> {
-        match &self.content {
-            Content::Verbatim(text) => rooms.get(&self.room)?.post(text, None, &[]).await,
-            Content::Compose(task) => {
-                ensure!(task.len() <= 8192, "public task too long");
-                let (tx, rx) = oneshot::channel();
-                rooms
-                    .commands(&self.room)?
-                    .try_send(Input::OwnerPost(task.to_owned(), tx))
-                    .map_err(|_| anyhow::anyhow!("public room busy or disconnected"))?;
-                rx.await.context("public composition did not finish")?
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -134,17 +191,36 @@ mod tests {
                 parse(input),
                 Some(Request {
                     room: "agents".into(),
-                    content: Content::Verbatim("Hello!".into())
+                    text: "Hello!".into()
                 })
             );
         }
-        assert_eq!(
-            parse("Could you post a greeting in #agents?"),
-            Some(Request {
-                room: "agents".into(),
-                content: Content::Compose("a greeting".into())
-            })
-        );
+        let joined = vec!["agents".to_owned(), "work".to_owned()];
+        for input in [
+            "Could you post a greeting in #agents?",
+            "Laitatko nämä mediat myös agents kanavalle",
+            "Lähetä kuvat #agents-kanavalle",
+            "Laitatko kuvat agents -kanavalle kiitos?",
+            "Lähetä kuvat kanavalle agents",
+            "Share these links in the agents channel",
+        ] {
+            assert_eq!(
+                named_destination(input, &joined).as_deref(),
+                Some("agents"),
+                "{input}"
+            );
+        }
+        for input in [
+            "Don't post in #agents",
+            "Read #agents",
+            "Voitko lukea agents kanavan?",
+            "Post this in #general",
+            "Send to #agents and #work",
+            "Share this in #other instead of agents kanavalle",
+            "Send me notes about agents",
+        ] {
+            assert!(named_destination(input, &joined).is_none(), "{input}");
+        }
         for input in [
             "Read #agents",
             "Don't post a greeting in #agents.",

@@ -148,6 +148,17 @@ def check(directory):
             push(leader, "Post to #alpha: private receipt will fail", private=True)
             assert wait("sent", "alpha", before+4)["post"]["body"] == "private receipt will fail"
             assert wait("private_post", leader, 8)["private_text"] == "Posted in #alpha."
+            push(leader, "Laitatko nämä mediat myös alpha kanavalle", private=True)
+            shared = wait("sent", "alpha", before+5)["post"]
+            assert shared["body"] == "https://example.org/demo.mp4" and "reply_to" not in shared
+            assert wait("private_post", leader, 9)["private_text"] == "Viesti lähetetty kanavalle #alpha."
+            # A public request can open a fresh top-level post even from within a thread.
+            push("alpha", "@buddy publish outside this thread", True, thread_root=first, thread_reply=True)
+            root_post = wait("sent", "alpha", before+6)["post"]
+            assert root_post["body"] == "Standalone announcement" and "reply_to" not in root_post
+            push(leader, "Share this private download in #alpha", private=True)
+            assert "public link" in wait("private_post", leader, 10)["private_text"]
+            assert not any("X-Amz-Signature=" in r.get("post",{}).get("body","") for r in history())
             push(leader, "Post to #alpha: impostor", sender=str(uuid.uuid4()), private=True)
             assert not any(r.get("post",{}).get("body") in ("do not send","impostor") for r in history())
             assert len(private_turns) == 2 and len({r["turn"] for r in private_turns}) == 1
@@ -165,7 +176,7 @@ def check(directory):
             assert "[owner DM] you: older private message" in diagnostic
             assert "read-only conversation; check /status ROOM" in diagnostic
             assert "[owner DM] delivery unconfirmed (HTTP 403, event_id " in diagnostic
-            assert diagnostic.count("received a new message") == 8
+            assert diagnostic.count("received a new message") == 10
             assert "[owner DM] public post status delivery: delivery unconfirmed (HTTP 403" in diagnostic
             assert sum(r.get("post", {}).get("body") == "private receipt will fail" for r in history()) == 1
         finally:

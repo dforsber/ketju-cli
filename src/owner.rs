@@ -113,31 +113,21 @@ pub async fn follow(
                 continue;
             }
             if let Some(post) = crate::owner_post::parse(&message.body) {
-                let fi = message.spoken_locale.as_deref() == Some("fi")
-                    || ["kirjoit", "lähet", "julkaise", "voisitko"]
-                        .iter()
-                        .any(|prefix| message.body.trim_start().to_lowercase().starts_with(prefix));
-                // Do not hold up the private inbox while the public model composes.
-                while publications.try_join_next().is_some() {}
-                if publications.len() >= 8 {
-                    let notice = if fi {
-                        "Julkisten viestien jono on täynnä."
-                    } else {
-                        "The public posting queue is full."
-                    };
-                    if let Err(e) = reply(&channel, notice).await {
-                        eprintln!("[owner DM] queue status delivery: {e:#}; no retry");
-                    }
-                    continue;
-                }
-                let rooms = opts.live_rooms.clone();
-                let private = channel.clone();
-                publications.spawn(async move { post.publish(&rooms, &private, fi).await });
+                dispatch(
+                    post,
+                    &mut publications,
+                    &channel,
+                    &opts.live_rooms,
+                    &message,
+                )
+                .await;
                 continue;
             }
+            let destination =
+                crate::owner_post::named_destination(&message.body, &opts.live_rooms.names());
             let _writing = typing.start(None);
             let mut context = Vec::new();
-            if model.is_none() && coding.is_none() {
+            if model.is_none() && (coding.is_none() || destination.is_some()) {
                 // Latest-first retained pages do not require the triggering live event
                 // to have reached cold storage. Only the live feed starts work.
                 let past = channel.retained(dm, None).await;
@@ -160,8 +150,18 @@ pub async fn follow(
                         Err(e) => eprintln!("[owner DM] history source unavailable: {e:#}"),
                     }
                 }
+            } else if destination.is_some() {
+                // A workspace turn may have shared a link since this chat thread last ran.
+                if let Ok(rows) = channel.context(dm, 0).await {
+                    context = participants_only(rows, profile)
+                        .into_iter()
+                        .filter(|row| row["id"] != message.id.to_string())
+                        .collect();
+                }
             }
-            if let Some(workspace) = &opts.workspace {
+            if let Some(workspace) = &opts.workspace
+                && destination.is_none()
+            {
                 if coding.is_none() {
                     match crate::coding::Coding::open(opts, profile, dm, workspace).await {
                         Ok(c) => coding = Some(c),
@@ -220,7 +220,7 @@ pub async fn follow(
                     }
                 }
             }
-            let input = json!({"room":"owner_dm","primary_public_room":primary,"joined_public_rooms":opts.live_rooms.names(),"recent_private_context":context,"event":{"owner_dm":message}});
+            let input = json!({"owner_public_destination":destination,"room":"owner_dm","primary_public_room":primary,"joined_public_rooms":opts.live_rooms.names(),"recent_private_context":context,"event":{"owner_dm":message}});
             let decision = match model
                 .as_mut()
                 .expect("private thread started")
@@ -234,6 +234,29 @@ pub async fn follow(
                     continue;
                 }
             };
+            if let (Some(room), Some(text)) = (destination, decision.public_post) {
+                if decision.image_id.is_some() || crate::owner_post::has_private_download(&text) {
+                    let notice = if finnish(&message) {
+                        "Tarvitsen julkisen linkin, jotta voin jakaa tämän kanavalle."
+                    } else {
+                        "I need a public link to share this in the channel."
+                    };
+                    if let Err(e) = reply(&channel, notice).await {
+                        eprintln!("[owner DM] media status delivery: {e:#}; no retry");
+                    }
+                    continue;
+                }
+                let post = crate::owner_post::Request { room, text };
+                dispatch(
+                    post,
+                    &mut publications,
+                    &channel,
+                    &opts.live_rooms,
+                    &message,
+                )
+                .await;
+                continue;
+            }
             if let Some(plan) = decision.schedule
                 && let Err(e) = schedule.add(plan)
             {
@@ -263,6 +286,39 @@ pub async fn follow(
             }
         }
     }
+}
+
+fn finnish(message: &crate::channel::Arrival) -> bool {
+    message.spoken_locale.as_deref() == Some("fi")
+        || ["kirjoit", "lähet", "julkaise", "voisitko", "laita", "jaa"]
+            .iter()
+            .any(|prefix| message.body.trim_start().to_lowercase().starts_with(prefix))
+}
+
+async fn dispatch(
+    post: crate::owner_post::Request,
+    publications: &mut tokio::task::JoinSet<()>,
+    channel: &Arc<Channel>,
+    rooms: &crate::codex::LiveRooms,
+    message: &crate::channel::Arrival,
+) {
+    let fi = finnish(message);
+    // Do not hold up the private inbox while the public model composes.
+    while publications.try_join_next().is_some() {}
+    if publications.len() >= 8 {
+        let notice = if fi {
+            "Julkisten viestien jono on täynnä."
+        } else {
+            "The public posting queue is full."
+        };
+        if let Err(e) = reply(channel, notice).await {
+            eprintln!("[owner DM] queue status delivery: {e:#}; no retry");
+        }
+        return;
+    }
+    let rooms = rooms.clone();
+    let private = channel.clone();
+    publications.spawn(async move { post.publish(&rooms, &private, fi).await });
 }
 
 pub(crate) async fn reply(channel: &Channel, text: &str) -> Result<()> {
