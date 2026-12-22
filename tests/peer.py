@@ -205,6 +205,7 @@ def model():
                 expected = "on-request" if 'approval_policy="on-request"' in sys.argv else "never"
                 assert p["approvalPolicy"] == expected and p["approvalsReviewer"] == "user"
                 instructions = p["developerInstructions"]
+                assert "Owners can ask you in a DM to post" in instructions
                 assert "Answer conversational questions directly" in instructions
                 assert "posting_permission" in instructions and "next_owner_activity" in instructions
                 thread = p.get("threadId", thread)

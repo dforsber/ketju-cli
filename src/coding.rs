@@ -121,7 +121,7 @@ impl Coding {
         owner: OwnerConversation<'_>,
     ) -> Result<String> {
         let mut input = vec![
-            json!({"type":"text","text":format!("Primary public room: #{}. Joined public room aliases: {:?}.",owner.primary,owner.rooms.names())}),
+            json!({"type":"text","text":format!("Primary public room: #{}. Joined public room aliases: {:?}. Public posting enabled at last observation: {:?}. Ketju can publish an owner-requested post to these channels and confirm the result.",owner.primary,owner.rooms.names(),owner.rooms.writable_names())}),
         ];
         // A resumed Codex thread can retain its original developer instructions.
         // Supply the current local guidance and this connection's inventory once.

@@ -111,6 +111,18 @@ impl LiveRooms {
             .map(|(n, _)| n.clone())
             .collect()
     }
+    pub fn writable_names(&self) -> Vec<String> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(name, ch)| {
+                ch.upgrade()
+                    .filter(|ch| ch.can_post())
+                    .map(|_| name.clone())
+            })
+            .collect()
+    }
 }
 pub enum ReadScope {
     Room(Arc<Channel>),

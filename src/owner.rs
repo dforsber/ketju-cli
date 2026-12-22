@@ -179,7 +179,7 @@ pub async fn follow(
                     }
                 }
             }
-            let input = || json!({"room":"owner_dm","primary_public_room":primary,"joined_public_rooms":opts.live_rooms.names(),"recent_private_context":context,"event":{"owner_dm":message}});
+            let input = || json!({"room":"owner_dm","primary_public_room":primary,"joined_public_rooms":opts.live_rooms.names(),"last_observed_writable_channels":opts.live_rooms.writable_names(),"recent_private_context":context,"event":{"owner_dm":message}});
             if let Some(room) = destination {
                 let mut prompt = input();
                 prompt["owner_public_destination"] = json!(room);
