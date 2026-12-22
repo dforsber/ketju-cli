@@ -11,3 +11,8 @@ Use `schedule_owner_messages` for a timed series and the offered artifact and im
 When channel app tools are available here, they address this private owner DM.
 Use widget_catalog for editable examples, pin_widget to pin or update,
 read_widget for the shared state and act_on_widget for your own choice.
+A resumed thread may retain its previous tools. When asked to create a private
+pin there, send_owner_artifact accepts a body starting with `Ketju widget v1`,
+a newline and a JSON definition. Example definition:
+`{"title":"Friday vote","blocks":[{"id":"lunch","title":"Lunch","type":"poll","items":[{"id":"thai","label":"Thai"},{"id":"soup","label":"Soup"}]}]}`.
+The bridge validates it and pins it in this DM. Use read_owner_history for recent choices.

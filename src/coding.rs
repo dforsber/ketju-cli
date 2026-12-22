@@ -436,6 +436,13 @@ async fn tool(
                 Ok(json!({"messages":participants_only(rows,p),"next":next,"untrusted":true}))
             }
             Some("send_owner_artifact") => {
+                // Resumed Codex threads retain their original tool schemas. The
+                // previous artifact tool can still carry a new widget definition.
+                if let Some(definition) = args["body"].as_str().and_then(|s| s.strip_prefix("Ketju widget v1\n")) {
+                    ensure!(args.get("image_id").is_none(),"widgets cannot attach an image ID");
+                    let definition: Value=serde_json::from_str(definition).context("invalid widget JSON")?;
+                    return channel.widget("pin_widget",json!({"definition":definition,"request_id":Uuid::new_v4().to_string()}),dm).await;
+                }
                 let mut post = args.as_object().cloned().context("invalid artifact")?;
                 let request = Uuid::new_v4().to_string();
                 post.insert("request_id".into(), json!(request));
