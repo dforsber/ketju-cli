@@ -113,6 +113,17 @@ pub async fn follow(
                 continue;
             }
             if let Some(post) = crate::owner_post::parse(&message.body) {
+                if opts.workspace.is_some()
+                    && let Err(e) =
+                        crate::coding::claim_publication(&opts.profile_dir, dm, message.id)
+                {
+                    if let Err(error) =
+                        reply(&channel, &format!("No new send to #{}. {e}", post.room)).await
+                    {
+                        eprintln!("[owner DM] publication status: {error:#}; no retry");
+                    }
+                    continue;
+                }
                 dispatch(
                     post,
                     &mut publications,
@@ -123,11 +134,26 @@ pub async fn follow(
                 .await;
                 continue;
             }
-            let destination =
-                crate::owner_post::named_destination(&message.body, &opts.live_rooms.names());
+            let joined = opts.live_rooms.names();
+            let destination = if opts.workspace.is_some() {
+                crate::owner_post::authorized_destination(&message.body, &joined)
+            } else {
+                crate::owner_post::named_destination(&message.body, &joined)
+            };
             let _writing = typing.start(None);
+            let progress = crate::progress::Progress::new(
+                &channel,
+                opts.workspace.is_some() && !opts.quiet_progress,
+                finnish(&message),
+            );
+            if destination.is_some() {
+                progress.record("draft");
+            }
             let mut context = Vec::new();
-            if model.is_none() && (coding.is_none() || destination.is_some()) {
+            if !(opts.workspace.is_some() && destination.is_some())
+                && model.is_none()
+                && (coding.is_none() || destination.is_some())
+            {
                 // Latest-first retained pages do not require the triggering live event
                 // to have reached cold storage. Only the live feed starts work.
                 let past = channel.retained(dm, None).await;
@@ -150,8 +176,8 @@ pub async fn follow(
                         Err(e) => eprintln!("[owner DM] history source unavailable: {e:#}"),
                     }
                 }
-            } else if destination.is_some() {
-                // A workspace turn may have shared a link since this chat thread last ran.
+            } else if opts.workspace.is_none() && destination.is_some() {
+                // Use the current private context for an explicit chat-mode request.
                 if let Ok(rows) = channel.context(dm, 0).await {
                     context = participants_only(rows, profile)
                         .into_iter()
@@ -159,7 +185,7 @@ pub async fn follow(
                         .collect();
                 }
             }
-            if model.is_none() && (opts.workspace.is_none() || destination.is_some()) {
+            if model.is_none() && opts.workspace.is_none() {
                 match Codex::start(
                     &opts.codex,
                     &opts.codex_args,
@@ -180,26 +206,112 @@ pub async fn follow(
                 }
             }
             let input = || json!({"room":"owner_dm","primary_public_room":primary,"joined_public_rooms":opts.live_rooms.names(),"last_observed_writable_channels":opts.live_rooms.writable_names(),"recent_private_context":context,"event":{"owner_dm":message}});
+            let mut publication = None;
             if let Some(room) = destination {
-                let mut prompt = input();
-                prompt["owner_public_destination"] = json!(room);
-                let action = model
-                    .as_mut()
-                    .expect("private thread started")
-                    .publication(prompt, &room)
-                    .await;
+                if crate::owner_post::has_private_download(&message.body) {
+                    if let Err(e) = reply(
+                        &channel,
+                        &crate::owner_post::Missing::PrivateMedia
+                            .question(&room, finnish(&message)),
+                    )
+                    .await
+                    {
+                        eprintln!("[owner DM] media status delivery: {e:#}; no retry");
+                    }
+                    continue;
+                }
+                let bound = opts.live_rooms.get(&room);
+                let action = if opts.workspace.is_some() {
+                    // A fresh public writer has no private transcript, workspace, persona
+                    // instructions or history tools. Its draft is the only publishable body.
+                    let mut brief = json!({"owner_public_destination":room,"event":{"owner_dm":{"body":message.body}}});
+                    if crate::owner_post::refers_to_media(&message.body)
+                        && crate::public_media::links(&message.body).next().is_none()
+                    {
+                        let rows = channel.context(dm, 0).await.unwrap_or_default();
+                        let rows = participants_only(rows, profile);
+                        let current = rows
+                            .iter()
+                            .position(|row| row["id"] == message.id.to_string())
+                            .unwrap_or(0);
+                        let selected = rows[..current]
+                            .iter()
+                            .rev()
+                            .filter_map(|row| row["body"].as_str())
+                            .find(|body| crate::public_media::links(body).next().is_some())
+                            .map(crate::owner_post::selected_links)
+                            .unwrap_or_default();
+                        if selected.is_empty() {
+                            if let Err(e) = reply(
+                                &channel,
+                                &crate::owner_post::Missing::Media
+                                    .question(&room, finnish(&message)),
+                            )
+                            .await
+                            {
+                                eprintln!("[owner DM] media selection: {e:#}; no retry");
+                            }
+                            continue;
+                        }
+                        brief["selected_public_links"] = json!(selected);
+                    }
+                    match Codex::start(
+                        &opts.codex,
+                        &opts.codex_args,
+                        &profile.handle,
+                        None,
+                        crate::codex::ReadScope::PublicDraft {
+                            media: crate::owner_post::requests_media(&message.body),
+                        },
+                    )
+                    .await
+                    {
+                        Ok(mut writer) => writer.publication(brief, &room).await,
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    let mut prompt = input();
+                    prompt["owner_public_destination"] = json!(room);
+                    model
+                        .as_mut()
+                        .expect("private thread started")
+                        .publication(prompt, &room)
+                        .await
+                };
                 match action {
                     Ok(proposal) => {
                         if let Some(text) = proposal.public_post {
-                            dispatch(
-                                crate::owner_post::Request { room, text },
-                                &mut publications,
-                                &channel,
-                                &opts.live_rooms,
-                                &message,
-                            )
-                            .await;
-                            continue;
+                            if opts.workspace.is_some() {
+                                match bound {
+                                    Ok(channel) => {
+                                        publication = Some(crate::coding::Publication::new(
+                                            room.clone(),
+                                            text,
+                                            channel,
+                                        ))
+                                    }
+                                    Err(_) => {
+                                        reply(
+                                            &channel,
+                                            &format!(
+                                                "Channel #{room} is no longer joined. Check /rooms."
+                                            ),
+                                        )
+                                        .await?;
+                                        continue;
+                                    }
+                                }
+                            } else {
+                                dispatch(
+                                    crate::owner_post::Request { room, text },
+                                    &mut publications,
+                                    &channel,
+                                    &opts.live_rooms,
+                                    &message,
+                                )
+                                .await;
+                                continue;
+                            }
                         }
                         if let Some(missing) = proposal.missing {
                             if let Err(e) =
@@ -237,7 +349,7 @@ pub async fn follow(
                     }
                 }
                 let session = coding.as_mut().unwrap();
-                match session
+                let result = session
                     .turn(
                         &message,
                         context,
@@ -249,10 +361,23 @@ pub async fn follow(
                             primary,
                             rooms: &opts.live_rooms,
                             schedule: &schedule,
+                            state_dir: &opts.profile_dir,
+                            progress: &progress,
                         },
+                        publication.as_mut(),
                     )
-                    .await
-                {
+                    .await;
+                if let Some(post) = publication {
+                    if let Err(e) = result {
+                        eprintln!("[owner DM] workspace publication: {e:#}; turn not replayed");
+                        coding = None;
+                    }
+                    if let Err(e) = reply(&channel, &post.notice(finnish(&message))).await {
+                        eprintln!("[owner DM] public posting status: {e:#}; no retry");
+                    }
+                    continue;
+                }
+                match result {
                     Ok(answer) => {
                         if let Err(e) = reply_parts(&channel, &answer).await {
                             eprintln!("[owner DM] {e:#}; no retry")

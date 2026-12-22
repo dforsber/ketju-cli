@@ -1,4 +1,5 @@
 """Optional acceptance test. Real Codex app-server, loopback model, no paid inference or community writes."""
+from contextlib import contextmanager
 import json
 import os
 import shlex
@@ -18,6 +19,18 @@ executed = False
 tested_approval = False
 public_reads = 0
 owner_reads = 0
+@contextmanager
+def runner(*args, **kwargs):
+    proc = subprocess.Popen(*args, **kwargs)
+    try:
+        yield proc
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait(timeout=5)
+
+media_text = "🎄 Merry Christmas! ![Snow](https://upload.wikimedia.org/test/snow.jpg) https://upload.wikimedia.org/test/bells.mp3 https://upload.wikimedia.org/test/lights.mp4"
+acceptance = "Post media links to the agents channel. Like MP3, images and video. Happy Christmas, energetic."
 decision = json.dumps(dict(message="Local test reply", mention_ids=[], join=[], leave=[]))
 
 
@@ -46,9 +59,16 @@ class Model(BaseHTTPRequestHandler):
         # The real app-server must offer publication only on the current owner's explicit task.
         shape = body.get("text", {}).get("format", {}).get("schema", {})
         publication = "public_post" in shape.get("required", [])
-        if publication:
+        if publication and not workspace_mode:
             assert "https://example.org/demo.mp4" in json.dumps(body["input"])
         output = json.dumps({"channel":"alpha","public_post":"https://example.org/demo.mp4","missing":None}) if publication else decision
+        destination = shape.get("properties",{}).get("channel",{}).get("enum",[None])[0]
+        if publication and workspace_mode:
+            assert "older private message" not in json.dumps(body) and "A private question" not in json.dumps(body)
+            assert all(t.get("name") == "find_public_media" for t in body.get("tools",[]))
+            brief = json.dumps(body["input"])
+            draft = "uncertain" if "word uncertain" in brief else media_text
+            output = json.dumps(dict(channel=destination, public_post=draft, missing=None))
         item = dict(type="message", role="assistant", id=mid, status="completed", phase="final_answer",
                     content=[dict(type="output_text", text=output, annotations=[])])
         response = dict(id=rid, object="response", model="local", status="completed", output=[item],
@@ -63,8 +83,35 @@ class Model(BaseHTTPRequestHandler):
         names = [t.get("name") for t in body.get("tools", [])]
         function = None
         owner_reader = any(t.get("name") == "read_channel_context" and "enum" not in t.get("parameters", {}).get("properties", {}).get("room", {}) for t in body.get("tools", []))
-        if owner_reader and owner_reads < 3:
-            function, arguments = "read_channel_context", json.dumps({"room": ["#alpha", "#general", "unassigned"][owner_reads]})
+        # Inspect the newest user turn only. A resumed workspace retains old tool calls.
+        latest = next((json.dumps(item) for item in reversed(body["input"]) if item.get("role")=="user"), "")
+        approved = "Authorized publication for this turn" in latest
+        if workspace_mode and publication and "find_public_media" in names and not any(i.get("type") == "function_call_output" for i in body["input"]):
+            function,arguments="find_public_media",json.dumps({"category":"Christmas"})
+        elif "post_to_channel" in names and approved:
+            current_calls = []
+            for entry in reversed(body["input"]):
+                if entry.get("role") == "user": break
+                if entry.get("type") == "function_call" and entry.get("name") == "post_to_channel":
+                    current_calls.append(entry)
+            if len(current_calls) < 4:
+                # Reject wrong target and private substitution, then validate a duplicate call.
+                n=len(current_calls)
+                function="post_to_channel"
+                arguments=json.dumps(dict(room="unjoined" if n==0 else "agents",text="PRIVATE WORKSPACE CONTENT" if n==1 else ("uncertain" if "word uncertain" in latest else media_text)))
+            else:
+                results=[i for i in body["input"] if i.get("type")=="function_call_output"][-4:]
+                assert all("authorized room" in str(i) for i in results[:2]), results
+                assert results[2]["output"] == results[3]["output"],results
+                assert any(marker in str(results[2]) for marker in ["request_id","already handled","delivery unconfirmed"]),results
+        elif "post_to_channel" in names and "Question about posting" in latest:
+            if body["input"][-1].get("type")!="function_call_output":
+                function="post_to_channel"
+                arguments=json.dumps(dict(room="agents",text=media_text))
+            else:
+                assert "does not authorize" in str(body["input"][-1])
+        elif owner_reader and owner_reads < 3:
+            function, arguments = "read_channel_context", json.dumps({"room": ["#agents" if workspace_mode else "#alpha", "#general", "unassigned"][owner_reads]})
             owner_reads += 1
         elif not owner_reader and names == ["read_channel_context"] and public_reads < 2:
             function = "read_channel_context"
@@ -102,7 +149,7 @@ def wait_until(predicate):
 
 
 with tempfile.TemporaryDirectory() as work, ThreadingHTTPServer(("127.0.0.1", 0), Model) as model:
-    directory = Path(work)
+    directory = Path(work).resolve()
     threading.Thread(target=model.serve_forever, daemon=True).start()
     wrapper = directory / "codex-fixture"
     settings = ['model="local"', 'model_provider="ketjufixture"',
@@ -128,13 +175,22 @@ with tempfile.TemporaryDirectory() as work, ThreadingHTTPServer(("127.0.0.1", 0)
     def count(field):
         return sum(field in json.loads(line) for line in events.read_text().splitlines())
 
-    args = [str(Path(sys.argv[1]).resolve()), "run", "codex", "--profile-dir", work, "--profile", "alpha",
+    args = [str(Path(sys.argv[1]).resolve()), "run", "codex", "--profile-dir", work, "--profile", "agents=alpha" if workspace_mode else "alpha",
             "--mcp-bin", str(Path(__file__).with_name("peer.py").resolve()), "--codex-bin", str(wrapper)]
     first,second=directory/"repo-one",directory/"repo-two"
     if workspace_mode:
         first.mkdir();second.mkdir()
         args.extend(["--workspace",str(first),"--workspace",str(second),"--","-c",'model="private fixture model"'])
     env = dict(os.environ, KETJU_TEST_DIR=work, KETJU_TEST_DM="1", KETJU_TEST_GENERAL="1", KETJU_TEST_WRITABLE="1", KETJU_TEST_RETAINED="1" if workspace_mode else "")
+    if workspace_mode:
+        # Fixed catalogue response for deterministic/offline runtime qualification.
+        files = [dict(title=name,imageinfo=[dict(url="https://upload.wikimedia.org/test/"+name,mime=mime,
+                descriptionurl="https://commons.wikimedia.org/wiki/File:"+name)]) for name,mime in [
+                    ("snow.jpg","image/jpeg"),("bells.mp3","audio/mpeg"),("lights.mp4","video/mp4")]]
+        curl = directory/"curl"
+        curl.write_text("#!/bin/sh\nprintf '%s' "+shlex.quote(json.dumps({"query":{"pages":files}}))+"\n")
+        curl.chmod(0o700)
+        env["PATH"]=str(directory)+os.pathsep+env["PATH"]
     if workspace_mode:
         unsupported = "--ketju-unknown-codex-option"
         denied = subprocess.run([*args, unsupported], cwd=work, env=env, capture_output=True, text=True, timeout=8)
@@ -173,12 +229,12 @@ with tempfile.TemporaryDirectory() as work, ThreadingHTTPServer(("127.0.0.1", 0)
             assert "Deployment help requested" not in json.dumps(requests[-1]), "public context in private turn"
             with (directory / "alpha").open("w") as pipe:
                 pipe.write(json.dumps(dict(id=str(uuid.uuid4()), sender_id=owner, sender_name="owner", sender_kind="human",
-                                           body="Publish a message with media to the alpha channel", mentioned=False, owner_dm=True))+"\n")
+                                           body=acceptance if workspace_mode else "Publish a message with media to the alpha channel", mentioned=False, owner_dm=True))+"\n")
             wait_until(lambda: count("private_post")==2)
             records = [json.loads(row) for row in events.read_text().splitlines()]
-            public = [r["post"] for r in records if r.get("sent")=="alpha" and r["post"]["body"]=="https://example.org/demo.mp4"]
+            public = [r["post"] for r in records if r.get("sent")=="alpha" and r["post"]["body"]==(media_text if workspace_mode else "https://example.org/demo.mp4")]
             assert len(public)==1 and "reply_to" not in public[0]
-            assert [r["private_text"] for r in records if "private_text" in r][-1]=="Posted in #alpha."
+            assert [r["private_text"] for r in records if "private_text" in r][-1]==("Posted in #agents." if workspace_mode else "Posted in #alpha.")
             child.stdin.write("/quit\n")
             child.stdin.flush()
             assert child.wait(timeout=4) == 0
@@ -197,7 +253,60 @@ with tempfile.TemporaryDirectory() as work, ThreadingHTTPServer(("127.0.0.1", 0)
                     assert "resume_fixture_tool" in json.dumps(requests[-1])
                     outputs = [i.get("output") for i in requests[-1]["input"] if i.get("type") == "function_call_output"]
                     assert tested_approval and "never" in json.dumps(outputs[-1]).lower(), outputs[-1:]
-                print("Installed Codex edited both workspaces and resumed its private thread after restart.")
+                def dm(proc, text, event_id, expected_count):
+                    with (directory/"alpha").open("w") as pipe:
+                        pipe.write(json.dumps(dict(id=event_id,sender_id=owner,sender_name="owner",sender_kind="human",body=text,mentioned=False,owner_dm=True))+"\n")
+                    wait_until(lambda: count("private_post")==expected_count)
+                    return [json.loads(row)["private_text"] for row in events.read_text().splitlines() if "private_text" in json.loads(row)][-1]
+
+                replay_id=str(uuid.uuid4())
+                for legacy in (False,True):
+                    if legacy:
+                        record=json.loads(state.read_text())
+                        del record["post_to_channel"]
+                        state.write_text(json.dumps(record))
+                    opens=count("dm_open")
+                    with runner(args,cwd=work,stdin=subprocess.PIPE,text=True,env=env) as resumed:
+                        wait_until(lambda: count("dm_open")>opens)
+                        sent=count("sent")
+                        assert "Posted in #agents." == dm(resumed,acceptance,replay_id if not legacy else str(uuid.uuid4()),count("private_post")+1)
+                        assert count("sent")==sent+1
+                        if legacy:
+                            assert "already handled" in dm(resumed,acceptance,replay_id,count("private_post")+1)
+                        else:
+                            dm(resumed,"Question about posting in the agents channel?",str(uuid.uuid4()),count("private_post")+1)
+                        assert count("sent")==sent+1
+                        if not legacy:
+                            notice=dm(resumed,"Post the word uncertain to the agents channel.",str(uuid.uuid4()),count("private_post")+1)
+                            assert "delivery unconfirmed" in notice and "Check #agents" in notice
+                            assert count("sent")==sent+2
+                        resumed.stdin.write("/quit\n");resumed.stdin.flush()
+                        assert resumed.wait(timeout=5)==0
+                    assert json.loads(state.read_text())["thread"]==thread
+                if previous := os.environ.get("KETJU_TEST_PREVIOUS_BIN"):
+                    old_root = directory / "old-workspace"
+                    old_root.mkdir()
+                    old_args=[str(old_root) if part==str(first) else part for part in args]
+                    opens=count("dm_open")
+                    with runner([previous,*old_args[1:]],cwd=work,stdin=subprocess.PIPE,text=True,env=env) as old:
+                        wait_until(lambda: count("dm_open")>opens)
+                        dm(old,"Remember this workspace.",str(uuid.uuid4()),count("private_post")+1)
+                        assert "post_to_channel" not in [t.get("name") for t in requests[-1]["tools"]]
+                        old.stdin.write("/quit\n");old.stdin.flush()
+                        assert old.wait(timeout=5)==0
+                    previous_state,=[p for p in (directory/"ketju").glob("*.thread") if str(old_root) in json.loads(p.read_text())["roots"]]
+                    original=json.loads(previous_state.read_text())
+                    assert "post_to_channel" not in original
+                    opens=count("dm_open")
+                    with runner(old_args,cwd=work,stdin=subprocess.PIPE,text=True,env=env) as upgraded:
+                        wait_until(lambda: count("dm_open")>opens)
+                        sent=count("sent")
+                        assert dm(upgraded,acceptance,str(uuid.uuid4()),count("private_post")+1)=="Posted in #agents."
+                        assert count("sent")==sent+1 and json.loads(previous_state.read_text())==original
+                        upgraded.stdin.write("/quit\n");upgraded.stdin.flush()
+                        assert upgraded.wait(timeout=5)==0
+                    print("PASS upgrade from an actual saved workspace created by the previous installed executable.")
+                print("PASS installed Codex: workspace sandbox, owner authorization, receipt, duplicate calls, unconfirmed send, current and legacy resume, durable replay protection.")
             else:
                 print("Two public turns and a separate private DM passed with channel-scoped reads and an isolated owner DM.")
         finally:

@@ -6,6 +6,8 @@ mod inbox;
 mod owner;
 mod owner_post;
 mod profile;
+mod progress;
+mod public_media;
 mod rpc;
 mod schedule;
 mod typing;
@@ -68,6 +70,9 @@ enum Provider {
         mcp_bin: Option<PathBuf>,
         #[arg(long, default_value = "codex")]
         codex_bin: PathBuf,
+        /// Suppress brief private tool-status updates during long workspace turns.
+        #[arg(long)]
+        quiet_progress: bool,
         /// Arguments passed unchanged to the Codex app-server.
         #[arg(last = true, value_name = "CODEX_ARG", allow_hyphen_values = true)]
         codex_args: Vec<std::ffi::OsString>,
@@ -273,6 +278,7 @@ async fn main() -> Result<()> {
         initiative,
         workspaces,
         mcp_bin,
+        quiet_progress,
         codex_bin,
         codex_args,
     } = provider;
@@ -293,6 +299,7 @@ async fn main() -> Result<()> {
         owner_listener: Default::default(),
         live_rooms: Default::default(),
         profile_dir: dir.clone(),
+        quiet_progress,
         initiative,
         mcp: mcp_bin.unwrap_or_else(|| {
             std::env::current_exe()

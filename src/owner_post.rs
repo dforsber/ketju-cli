@@ -30,6 +30,13 @@ pub fn parse(input: &str) -> Option<Request> {
             text: text.trim().to_owned(),
         });
     }
+    if line.contains('?')
+        && ["could you ", "can you ", "voisitko "]
+            .iter()
+            .any(|prefix| line.to_lowercase().starts_with(prefix))
+    {
+        return None;
+    }
     let line = command(line, &["could you", "can you", "please", "voisitko"]).unwrap_or(line);
     let rest = command(
         line,
@@ -138,6 +145,197 @@ pub fn named_destination(input: &str, joined: &[String]) -> Option<String> {
     target.filter(|_| directed).cloned()
 }
 
+pub fn requests_media(brief: &str) -> bool {
+    let lower = brief.to_lowercase();
+    [
+        "media", "mp3", "audio", "video", "image", "photo", "picture", "kuva", "kuv", "bild",
+        "länk", "ljud",
+    ]
+    .iter()
+    .any(|term| lower.contains(term))
+}
+
+/// Only extract the explicitly referenced prior selection. A draft never gets
+/// the surrounding DM prose, private asset downloads or unrelated old messages.
+pub fn refers_to_media(brief: &str) -> bool {
+    let line = brief.to_lowercase();
+    requests_media(&line)
+        && [
+            "these",
+            "those",
+            "the two",
+            "the links",
+            "the image",
+            "the video",
+            "nämä",
+            "nuo",
+            "edellä",
+            "de här",
+            "dessa",
+        ]
+        .iter()
+        .any(|w| line.contains(w))
+}
+
+pub fn selected_links(body: &str) -> Vec<String> {
+    crate::public_media::links(body)
+        .filter(|url| {
+            let host = url
+                .trim_start_matches("https://")
+                .split('/')
+                .next()
+                .unwrap_or("");
+            !has_private_download(url)
+                && !url.contains(['?', '#', '@'])
+                && [
+                    "upload.wikimedia.org",
+                    "commons.wikimedia.org",
+                    "images.unsplash.com",
+                    "media.w3.org",
+                    "interactive-examples.mdn.mozilla.net",
+                    "www.youtube.com",
+                    "youtu.be",
+                    "vimeo.com",
+                    "archive.org",
+                    "example.org",
+                ]
+                .contains(&host)
+        })
+        .take(12)
+        .collect()
+}
+
+/// The model can interpret the brief, but cannot grant itself publication rights.
+pub fn authorized_destination(input: &str, joined: &[String]) -> Option<String> {
+    // A domain's dots and URL fragments are neither sentence boundaries nor destinations.
+    let line = input
+        .split_whitespace()
+        .map(|w| if w.contains("://") { "link" } else { w })
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    let line = line.replace("’", "'");
+    let clause = line.split(['.', '!', '?', '\n']).next()?.trim();
+    let direct = command(
+        clause,
+        &[
+            "please",
+            "could you",
+            "can you",
+            "would you",
+            "i'd like you to",
+            "voisitko",
+            "voitko",
+        ],
+    )
+    .unwrap_or(clause);
+    let direct = command(direct, &["please"]).unwrap_or(direct);
+    command(
+        direct,
+        &[
+            "post",
+            "publish",
+            "send",
+            "share",
+            "julkaise",
+            "julkaista",
+            "jaa",
+            "jakaa",
+            "lähetä",
+            "lähettää",
+            "laita",
+            "laitatko",
+            "skicka",
+            "publicera",
+            "dela",
+            "lägg upp",
+        ],
+    )?;
+    if line.contains(['"', '“', '”', '‘', '’', '`', '>'])
+        || line.contains(" '")
+        || line.split(|c: char| !c.is_alphabetic()).any(|w| {
+            matches!(
+                w,
+                "if" | "unless"
+                    | "whether"
+                    | "draft"
+                    | "hypothetically"
+                    | "instead"
+                    | "private"
+                    | "secret"
+                    | "password"
+                    | "token"
+                    | "jos"
+                    | "luonnos"
+                    | "yksityinen"
+                    | "om"
+                    | "utkast"
+            )
+        })
+        || line.contains("not yet")
+        || line.contains("only after")
+        || line.contains("before sending")
+        || line.contains("later")
+        || line.contains("after approval")
+    {
+        return None;
+    }
+    if line.contains('?')
+        || line.contains("but ")
+        || line.contains("as a ")
+        || line.contains("rather than")
+        || line.contains("without posting")
+    {
+        return None;
+    }
+    let room = named_destination(clause, joined)?;
+    let tokens: Vec<_> = clause
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric() && !matches!(c, '-' | '_')))
+        .collect();
+    let directed = tokens.iter().enumerate().any(|(i, w)| {
+        let previous = &tokens[..i];
+        let exact = *w == room;
+        let destination = [
+            "to",
+            "in",
+            "on",
+            "into",
+            "till",
+            "i",
+            "kanavalle",
+            "kanavalla",
+            "kanalen",
+        ]
+        .iter()
+        .any(|prep| {
+            previous.ends_with(&[prep])
+                || previous.ends_with(&[prep, "the"])
+                || previous.ends_with(&[prep, "channel"])
+                || previous.ends_with(&[prep, "the", "channel"])
+        });
+        (exact
+            && (destination
+                || tokens
+                    .get(i + 1)
+                    .is_some_and(|v| matches!(*v, "kanavalle" | "-kanavalle"))))
+            || [
+                "-kanavalle",
+                "-kanavalla",
+                "-kanalen",
+                "iin",
+                "issa",
+                "issä",
+            ]
+            .iter()
+            .any(|suffix| w.strip_suffix(suffix) == Some(room.as_str()))
+    });
+    if !directed {
+        return None;
+    }
+    (named_destination(&line, joined)? == room).then_some(room)
+}
+
 // A generated public post can share ordinary links. Signed object URLs carry
 // private download access even if the model presents them as ordinary media.
 pub fn has_private_download(text: &str) -> bool {
@@ -146,6 +344,14 @@ pub fn has_private_download(text: &str) -> bool {
         "x-amz-signature=",
         "x-amz-credential=",
         "x-amz-security-token=",
+        "x-goog-signature=",
+        "access_token=",
+        "signature=",
+        "sig=",
+        "file://",
+        "localhost:",
+        "://127.",
+        "://[::1]",
     ]
     .iter()
     .any(|marker| lower.contains(marker))
@@ -243,6 +449,43 @@ impl Request {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn current_owner_must_direct_one_publication() {
+        let joined = vec!["agents".into(), "work".into()];
+        for input in [
+            "Post media links to the agents channel. Like MP3, images and video. Happy Christmas, energetic.",
+            "Please share https://example.org/a.mp3 in #agents 🎄",
+            "Julkaise kuva agents-kanavalle",
+            "Dela bilden i kanalen agents",
+        ] {
+            assert_eq!(
+                authorized_destination(input, &joined).as_deref(),
+                Some("agents"),
+                "{input}"
+            );
+        }
+        for input in [
+            "Can I post to #agents?",
+            "Post a note in #agents?",
+            "Draft a post in #agents",
+            "She asked: post to #agents",
+            "\"Post to #agents\"",
+            "Post an example of ‘send to #agents’",
+            "Send me an example. Post it in #agents",
+            "Post the words `to #agents` in the DM",
+            "Post in #agents and #work",
+            "Publish to #other",
+            "Post a greeting. Was #agents busy?",
+            "If you agree, post to #agents",
+            "Post to my website mentioning #agents",
+            "Publish in #agents only after approval",
+            "Post to #agents. But don't send yet.",
+            "Explain how to post in #agents",
+        ] {
+            assert!(authorized_destination(input, &joined).is_none(), "{input}");
+        }
+    }
+
     #[test]
     fn only_explicit_public_instructions_leave_the_dm() {
         for input in [

@@ -125,6 +125,7 @@ impl LiveRooms {
     }
 }
 pub enum ReadScope {
+    PublicDraft { media: bool },
     Room(Arc<Channel>),
     Owner { rooms: LiveRooms, primary: String },
 }
@@ -147,6 +148,9 @@ impl ReadScope {
         }
         let page: Page = serde_json::from_value(args.clone())?;
         match self {
+            Self::PublicDraft { .. } => {
+                bail!("conversation history is unavailable while drafting public text")
+            }
             Self::Room(room) => {
                 let id = match page.room.as_deref() {
                     None => room.id,
@@ -185,6 +189,8 @@ pub struct Codex {
     events: mpsc::Receiver<Value>,
     thread: String,
     scope: ReadScope,
+    _cwd: Option<tempfile::TempDir>,
+    public_links: std::collections::BTreeSet<String>,
 }
 impl Codex {
     pub async fn start(
@@ -196,15 +202,33 @@ impl Codex {
     ) -> Result<Self> {
         let mut cmd = app_server(bin, args);
         let private = matches!(scope, ReadScope::Owner { .. });
+        let clean_cwd = if matches!(scope, ReadScope::PublicDraft { .. }) {
+            Some(tempfile::tempdir()?)
+        } else {
+            None
+        };
+        if let Some(dir) = &clean_cwd {
+            cmd.current_dir(dir.path());
+        }
         let (peer, events) = Peer::coding(&mut cmd)?;
         peer.call("initialize",json!({"clientInfo":{"name":"ketju","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}})).await?;
         peer.notify("initialized").await?;
-        let setting = if private {
+        let setting = if matches!(scope, ReadScope::PublicDraft { .. }) {
+            "Compose only public copy from the supplied brief. When the owner delegates the media choice, use find_public_media to choose actual catalogue files, or use links explicitly supplied by the owner. Never guess a URL. Pick suitable categories for the requested subject and media types. Credit creators when known. Use Markdown image syntax and direct media links."
+        } else if private {
             include_str!("../prompts/owner-dm.md")
         } else {
             include_str!("../prompts/public-channel.md")
         };
-        let tools = json!([context_tool(private)]);
+        let tools = if let ReadScope::PublicDraft { media } = scope {
+            if media {
+                json!([crate::public_media::tool()])
+            } else {
+                json!([])
+            }
+        } else {
+            json!([context_tool(private)])
+        };
         let result=peer.call("thread/start",json!({"ephemeral":true,"isolatedDynamicTools":true,"dynamicTools":tools,"environments":[],"approvalPolicy":"never","sandbox":"read-only",
             "baseInstructions":include_str!("../prompts/conversation.md"),
             "developerInstructions":format!("Your handle is @{handle}.\n{setting}\n{}\nOperator persona instructions: {}",crate::schedule::SCHEDULING_GUIDANCE,instructions.unwrap_or(""))
@@ -222,6 +246,8 @@ impl Codex {
             events,
             thread,
             scope,
+            _cwd: clean_cwd,
+            public_links: Default::default(),
         })
     }
     pub async fn decide(&mut self, input: Value) -> Result<Decision> {
@@ -248,9 +274,27 @@ impl Codex {
         room: &str,
     ) -> Result<crate::owner_post::Proposal> {
         ensure!(
-            matches!(self.scope, ReadScope::Owner { .. }),
+            matches!(
+                self.scope,
+                ReadScope::Owner { .. } | ReadScope::PublicDraft { .. }
+            ),
             "private owner turn required"
         );
+        let media_draft = matches!(self.scope, ReadScope::PublicDraft { media: true });
+        if media_draft {
+            self.public_links.extend(crate::public_media::links(
+                input["event"]["owner_dm"]["body"]
+                    .as_str()
+                    .unwrap_or_default(),
+            ));
+            self.public_links.extend(
+                input["selected_public_links"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|u| u.as_str().map(str::to_owned)),
+            );
+        }
         let output = crate::owner_post::proposal_schema(room);
         let proposal: crate::owner_post::Proposal =
             tokio::time::timeout(Duration::from_secs(300), self.turn(input, &output))
@@ -268,6 +312,13 @@ impl Codex {
                 "invalid channel post proposal"
             );
         }
+        if media_draft && let Some(body) = &proposal.public_post {
+            ensure!(
+                !body.contains("http://")
+                    && crate::public_media::links(body).all(|url| self.public_links.contains(&url)),
+                "media URL was neither selected by the owner nor found in the public catalogue"
+            );
+        }
         Ok(proposal)
     }
     async fn turn<T: serde::de::DeserializeOwned>(
@@ -281,7 +332,7 @@ impl Codex {
         ) {
             json!([
                 {"type":"text","text":serde_json::to_string(&input)?},
-                {"type":"text","text":format!("New authenticated owner DM. Joined public destination is #{channel}. The local host executes your post_channel_message action on that channel. If asked to publish now, fill public_post with the finished message, including the requested links, and set missing to null. A request for a message with media lets you choose: use a suitable public media link from the prior messages. Ask for a link only when necessary to identify specific requested media or when no usable public media is known. Leave both null only for a private discussion. The owner's current words follow.\n{request}")}
+                {"type":"text","text":format!("New authenticated owner DM. Joined public destination is #{channel}. The local host executes your post_channel_message action on that channel. If asked to publish now, fill public_post with the finished message, including the requested links, and set missing to null. A request for a message with media lets you choose: choose suitable known public links, including every requested media type. Ask for a link only when necessary to identify specific requested media or when no usable public media is known. Leave both null only for a private discussion. The owner's current words follow.\n{request}")}
             ])
         } else {
             json!([{"type":"text","text":serde_json::to_string(&input)?}])
@@ -291,19 +342,41 @@ impl Codex {
             .as_str()
             .context("missing Codex turn ID")?;
         let mut answer = None;
+        let mut media_queries = 0;
         while let Some(event) = self.events.recv().await {
             let p = &event["params"];
             if let Some(request) = event.get("id") {
                 if event["method"] == "item/tool/call"
                     && p["threadId"] == self.thread
                     && p["turnId"] == id
-                    && p["tool"] == "read_channel_context"
+                    && (p["tool"] == "read_channel_context" || p["tool"] == "find_public_media")
                 {
-                    let result = self.scope.read(&p["arguments"]).await;
+                    let result = if p["tool"] == "find_public_media" {
+                        if matches!(self.scope, ReadScope::PublicDraft { media: true })
+                            && media_queries < 4
+                        {
+                            media_queries += 1;
+                            let files = crate::public_media::lookup(&p["arguments"]).await;
+                            if let Ok(Value::Array(rows)) = &files {
+                                for row in rows {
+                                    self.public_links.extend(
+                                        ["url", "source"]
+                                            .iter()
+                                            .filter_map(|key| row[key].as_str().map(str::to_owned)),
+                                    );
+                                }
+                            }
+                            files
+                        } else {
+                            Err(anyhow::anyhow!("public catalogue unavailable"))
+                        }
+                    } else {
+                        self.scope.read(&p["arguments"]).await
+                    };
                     let success = result.is_ok();
                     let text = result
                         .map(|data| data.to_string())
-                        .unwrap_or_else(|_| "Channel context unavailable.".into());
+                        .unwrap_or_else(|_| "Requested context unavailable.".into());
                     self.peer.answer(request,Some(json!({"success":success,"contentItems":[{"type":"inputText","text":text}]}))).await?;
                 } else {
                     self.peer.answer(request, None).await?;

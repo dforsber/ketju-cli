@@ -222,6 +222,14 @@ def check(directory):
                 assert terminal.read_text().count("echo LOCAL_ONLY") == int(interactive)
                 assert ("Local decision:" in terminal.read_text()) == interactive
                 assert not any("sent" in r for r in history())
+                if not interactive:
+                    push("alpha","Progress fixture",private=True)
+                    deadline=time.monotonic()+18
+                    while len([r for r in history() if "private_post" in r]) < 3:
+                        assert time.monotonic()<deadline
+                        time.sleep(.05)
+                    assert [r["private_text"] for r in history() if "private_post" in r][-2:]==["Step 1 · Running a command.","Finished."]
+                    assert not any("PRIVATE SENTINEL" in r.get("private_text","") or "PRIVATE COMMAND" in r.get("private_text","") or "sent" in r for r in history())
                 proc.stdin.write("/quit\n")
                 proc.stdin.flush()
                 assert proc.wait(timeout=4) == 0

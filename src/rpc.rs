@@ -133,6 +133,16 @@ impl Peer {
                             let _ = tx.send(msg);
                         }
                     }
+                    (None, Some(method @ ("item/started" | "item/completed")))
+                        if coding
+                            && events.capacity() > 32
+                            && crate::progress::phase(&msg["params"]["item"]).is_some() =>
+                    {
+                        let p = &msg["params"];
+                        // Fixed operation labels are the only optional events queued.
+                        // Leave capacity for tool calls and the authoritative turn result.
+                        let _=events.try_send(json!({"method":method,"params":{"threadId":p["threadId"],"turnId":p["turnId"],"item":{"type":p["item"]["type"],"tool":p["item"]["tool"]}}}));
+                    }
                     (None, Some("item/completed" | "turn/completed"))
                         if !mcp
                             && (msg["method"] == "turn/completed"

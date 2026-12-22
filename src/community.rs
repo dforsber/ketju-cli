@@ -6,6 +6,7 @@ use tokio::{sync::mpsc, task::JoinSet};
 use uuid::Uuid;
 
 pub struct Options {
+    pub quiet_progress: bool,
     pub workspace: Option<crate::workspace::Workspace>,
     pub rooms: Vec<String>,
     pub joined: std::sync::Mutex<std::collections::BTreeSet<String>>,

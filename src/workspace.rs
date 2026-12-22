@@ -111,7 +111,7 @@ impl Workspace {
             h.finish()
         ))
     }
-    pub fn load(&self, path: &Path) -> Result<Option<Uuid>> {
+    pub fn load(&self, path: &Path) -> Result<Option<(Uuid, bool)>> {
         let bytes = match fs::read(path) {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -122,12 +122,19 @@ impl Workspace {
             record["roots"] == json!(self.roots),
             "workspace roots have changed"
         );
-        Ok(Some(serde_json::from_value(record["thread"].clone())?))
+        Ok(Some((
+            serde_json::from_value(record["thread"].clone())?,
+            record["post_to_channel"] == true,
+        )))
     }
     pub fn save(&self, path: &Path, thread: Uuid) -> Result<()> {
         let mut file =
             tempfile::NamedTempFile::new_in(path.parent().context("missing state directory")?)?;
-        write!(file, "{}", json!({"roots":self.roots,"thread":thread}))?;
+        write!(
+            file,
+            "{}",
+            json!({"roots":self.roots,"thread":thread,"post_to_channel":true})
+        )?;
         file.as_file().sync_all()?;
         file.persist(path)?;
         Ok(())

@@ -219,6 +219,13 @@ def model():
             turn = str(uuid.uuid4())
             if "outputSchema" not in p:
                 output(dict(id=rid, result=dict(turn=dict(id=turn))))
+                if p["input"][-1]["text"] == "Progress fixture":
+                    for item in [dict(type="reasoning",text="PRIVATE SENTINEL"),dict(type="commandExecution",command="PRIVATE COMMAND")]:
+                        output(dict(method="item/started",params=dict(threadId=thread,turnId=turn,item=item)))
+                    time.sleep(13)
+                    output(dict(method="item/completed",params=dict(threadId=thread,turnId=turn,item=dict(type="agentMessage",phase="final_answer",text="Finished."))))
+                    output(dict(method="turn/completed",params=dict(threadId=thread,turn=dict(id=turn,status="completed"))))
+                    continue
                 output(dict(id="local-approval", method="item/commandExecution/requestApproval",
                             params=dict(threadId=thread, turnId=turn, reason="fixture reason",
                                         command="echo LOCAL_ONLY", commandActions=[dict(command="echo LOCAL_ONLY")])))

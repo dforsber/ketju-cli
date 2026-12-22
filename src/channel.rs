@@ -101,6 +101,56 @@ fn general_binding(listing: &Value, persona: Uuid, primary: Uuid) -> Option<Uuid
         .then_some(id)
 }
 
+fn admission_error(status: &Value) -> String {
+    let code = status["reason"]
+        .as_str()
+        .filter(|s| {
+            matches!(
+                *s,
+                "pairing_rejected"
+                    | "pairing_required"
+                    | "invalid_grant"
+                    | "permission_denied"
+                    | "slow_down"
+                    | "session_limit"
+                    | "owner_pair_unavailable"
+                    | "unsupported_conversations"
+                    | "unauthorized"
+                    | "protocol_error"
+                    | "session_unavailable"
+                    | "grant_expired"
+                    | "scope_mismatch"
+                    | "refresh_unconfirmed"
+                    | "conflict"
+                    | "request_timeout"
+                    | "transport_unavailable"
+                    | "connector_unavailable"
+            )
+        })
+        .unwrap_or("connector_unavailable");
+    let operation = status["operation"]
+        .as_str()
+        .filter(|s| {
+            matches!(
+                *s,
+                "discovery"
+                    | "credential"
+                    | "refresh"
+                    | "attach"
+                    | "recover"
+                    | "resume"
+                    | "conversations"
+            )
+        })
+        .unwrap_or("admission");
+    let http = status["http_status"]
+        .as_u64()
+        .filter(|v| (100..600).contains(v))
+        .map(|v| format!(", HTTP {v}"))
+        .unwrap_or_default();
+    format!("MCP {operation} failed ({code}{http})")
+}
+
 impl Channel {
     async fn handshake(bin: &Path, profile: &Path) -> Result<(Peer, bool)> {
         let (peer, _) = Peer::spawn(Command::new(bin).arg(profile), true)?;
@@ -239,13 +289,7 @@ impl Channel {
                     }
                 }
                 Some("connecting") => {}
-                _ => bail!(
-                    "MCP connection unavailable ({})",
-                    status["reason"]
-                        .as_str()
-                        .filter(|s| s.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'))
-                        .unwrap_or("check profile")
-                ),
+                _ => bail!("{}", admission_error(&status)),
             }
             ensure!(
                 Instant::now() < deadline,
@@ -403,6 +447,13 @@ impl Channel {
             .await
             .map(|_| ())
     }
+    pub async fn publish_once(&self, text: &str) -> Result<Value> {
+        let (receipt, request) = self.submit_post(text, None, &[], None, None).await?;
+        self.confirm_post(&receipt, &request, false).await?;
+        Ok(json!({"status":"accepted","request_id":request,
+            "message_id":receipt["message_id"].as_str().and_then(|id| Uuid::parse_str(id).ok())}))
+    }
+
     pub async fn scheduled_post(
         &self,
         text: &str,
@@ -636,6 +687,19 @@ pub(crate) fn checked_receipt(receipt: &Value, request: &str) -> Result<()> {
             {
                 detail.push_str(&format!(", {reason}"));
             }
+            if receipt["denial"].is_null()
+                && let Some(
+                    code @ ("unauthorized"
+                    | "permission_denied"
+                    | "resource_unavailable"
+                    | "conflict"
+                    | "message_too_large"
+                    | "rate_limited"
+                    | "upstream_unavailable"),
+                ) = receipt["code"].as_str()
+            {
+                detail.push_str(&format!(", {code}"));
+            }
             if let Some(time) = receipt["failed_at"].as_str()
                 && time.len() == 24
                 && time
@@ -669,7 +733,16 @@ pub(crate) fn checked_receipt(receipt: &Value, request: &str) -> Result<()> {
         .filter(|s| {
             matches!(
                 *s,
-                "session_limit"
+                "permission_denied"
+                    | "transport_unavailable"
+                    | "request_timeout"
+                    | "grant_expired"
+                    | "invalid_grant"
+                    | "scope_mismatch"
+                    | "refresh_unconfirmed"
+                    | "conflict"
+                    | "protocol_error"
+                    | "session_limit"
                     | "session_unavailable"
                     | "owner_pair_unavailable"
                     | "unauthorized"
