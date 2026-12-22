@@ -55,6 +55,7 @@ pub struct Channel {
     pub(crate) id: Uuid,
     persona: Uuid,
     pub(crate) connector_tools: String,
+    pub(crate) widget_tools: Vec<Value>,
     exact_lookup: bool,
     pub(crate) typing_events: bool,
     pub(crate) owner_activity: bool,
@@ -206,6 +207,7 @@ impl Channel {
             id: p.channel,
             persona: p.persona,
             connector_tools: String::new(),
+            widget_tools: Vec::new(),
             exact_lookup: false,
             typing_events: false,
             owner_activity: false,
@@ -252,6 +254,16 @@ impl Channel {
                                 tool["name"] == "read_messages"
                                     && tool["inputSchema"]["properties"]["message_id"].is_object()
                             });
+                            channel.widget_tools = offered.iter().filter_map(|tool| {
+                                let name = tool["name"].as_str()?;
+                                if !matches!(name, "widget_catalog" | "read_widget" | "pin_widget" | "act_on_widget") {return None;}
+                                let mut schema = tool["inputSchema"].clone();
+                                schema["properties"].as_object_mut()?.remove("channel_id");
+                                if let Some(fields)=schema["required"].as_array_mut() {
+                                    fields.retain(|f| f!="channel_id");
+                                }
+                                Some(json!({"type":"function","name":name,"description":tool["description"],"inputSchema":schema}))
+                            }).collect();
                             channel.connector_tools = offered
                                 .iter()
                                 .filter_map(|tool| tool["name"].as_str())
@@ -324,6 +336,28 @@ impl Channel {
             .get_mut("structuredContent")
             .map(Value::take)
             .context("missing structured MCP result")
+    }
+    pub(crate) async fn widget(&self, name: &str, mut args: Value, target: Uuid) -> Result<Value> {
+        ensure!(
+            self.widget_tools.iter().any(|t| t["name"] == name),
+            "widget tool unavailable"
+        );
+        ensure!(
+            args.is_object() && args.get("channel_id").is_none(),
+            "widget target must be this conversation"
+        );
+        if name != "widget_catalog" {
+            args["channel_id"] = json!(target);
+        }
+        let request = args["request_id"].as_str().map(str::to_owned);
+        let result = self.tool(name, args).await?;
+        if matches!(name, "pin_widget" | "act_on_widget") {
+            checked_receipt(
+                &result["receipts"][0],
+                request.as_deref().context("missing request ID")?,
+            )?;
+        }
+        Ok(result)
     }
     pub(crate) async fn tool(&self, name: &str, args: Value) -> Result<Value> {
         Self::unpack(
@@ -722,6 +756,14 @@ pub(crate) fn checked_receipt(receipt: &Value, request: &str) -> Result<()> {
                 {
                     detail.push_str(&format!(", {field} {id}"));
                 }
+            }
+            if failure == "http"
+                && receipt["http_status"] == 403
+                && receipt["denial"] == "binding_required"
+            {
+                bail!(
+                    "writer binding required ({detail}); this message was not replayed; a new message can establish the binding"
+                )
             }
             bail!("delivery unconfirmed ({detail}); check the conversation")
         }

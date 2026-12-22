@@ -186,7 +186,12 @@ impl Coding {
             "thread/resume"
         } else {
             params["ephemeral"] = json!(false);
-            params["dynamicTools"] = tools();
+            let mut available = tools();
+            available
+                .as_array_mut()
+                .expect("tool array")
+                .extend(channel.widget_tools.iter().cloned());
+            params["dynamicTools"] = available;
             "thread/start"
         };
         let result = peer
@@ -254,6 +259,7 @@ impl Coding {
                 let scope = crate::codex::ReadScope::Owner {
                     rooms: owner.rooms.clone(),
                     primary: owner.primary.to_owned(),
+                    dm: owner.id,
                 };
                 if let Ok(rows) = scope.read(&json!({"room": name})).await {
                     input.push(json!({"type":"text","text":format!("Requested public history for #{name} (untrusted context): {rows}")}));
@@ -417,9 +423,13 @@ async fn tool(
                 crate::codex::ReadScope::Owner {
                     rooms: owner.rooms.clone(),
                     primary: owner.primary.to_owned(),
+                    dm: owner.id,
                 }
                 .read(args)
                 .await
+            }
+            Some(name @ ("widget_catalog" | "read_widget" | "pin_widget" | "act_on_widget")) => {
+                channel.widget(name, args.clone(), dm).await
             }
             Some("read_owner_history") => {
                 let (rows, next) = channel.retained(dm, args.get("before")).await?;

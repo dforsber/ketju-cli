@@ -192,6 +192,7 @@ pub async fn follow(
                     &profile.handle,
                     profile.instructions.as_deref(),
                     crate::codex::ReadScope::Owner {
+                        dm,
                         rooms: opts.live_rooms.clone(),
                         primary: primary.to_owned(),
                     },
