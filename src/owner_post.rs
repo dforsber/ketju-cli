@@ -165,7 +165,7 @@ pub fn proposal_schema(room: &str) -> Value {
         "properties":{
             "channel":{"type":"string","enum":[room]},
             "public_post":{"type":["string","null"],"description":"Put the finished public message here to execute post_channel_message. Use Markdown for image links and direct URLs for audio and video. Null only for a private question or clarification."},
-            "missing":{"type":["string","null"],"enum":["content","media","private_media",null],"description":"For a request to publish, identify any missing detail, otherwise null. If the owner did not ask for publication, both public_post and missing are null."}
+            "missing":{"type":["string","null"],"enum":["content","media","private_media",null],"description":"Null when a public media link is available and the owner leaves the choice to you. Only identify information that is essential to fulfil the request. If the owner did not ask for publication, both public_post and missing are null."}
         },
         "required":["channel","public_post","missing"]
     })

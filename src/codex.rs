@@ -281,7 +281,7 @@ impl Codex {
         ) {
             json!([
                 {"type":"text","text":serde_json::to_string(&input)?},
-                {"type":"text","text":format!("New authenticated owner DM. Joined public destination is #{channel}. The local host executes your post_channel_message action on that channel. If asked to publish now, fill public_post with the finished message, including the requested links, and set missing to null. Set missing if you need more information. Leave both null only for a private discussion. The owner's current words follow.\n{request}")}
+                {"type":"text","text":format!("New authenticated owner DM. Joined public destination is #{channel}. The local host executes your post_channel_message action on that channel. If asked to publish now, fill public_post with the finished message, including the requested links, and set missing to null. A request for a message with media lets you choose: use a suitable public media link from the prior messages. Ask for a link only when necessary to identify specific requested media or when no usable public media is known. Leave both null only for a private discussion. The owner's current words follow.\n{request}")}
             ])
         } else {
             json!([{"type":"text","text":serde_json::to_string(&input)?}])
