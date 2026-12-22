@@ -123,12 +123,33 @@ def check(directory):
             push(leader, "uncertain", private=True)
             assert wait("private_post", leader, 1)["private_text"] == "private answer private question"
             assert wait("private_post", leader, 2)["private_text"] == "private answer uncertain"
-            push(leader, "public followup", True)
-            wait("sent", leader, 4 if leader == "alpha" else 3)
+            public_before = sum(r.get("sent") == leader for r in history())
+            followup_id = push(leader, "public followup", True)
+            assert wait("sent", leader, public_before+1)["post"]["reply_to"] == followup_id
             assert any(r.get("writing") and r["dm"] for r in history())
             assert any(r.get("writing") and not r["dm"] for r in history())
             assert any(r.get("writing") is False for r in history())
             private_turns = [r for r in history() if "owner_dm" in r.get("prompt", {}).get("event", {})]
+            before = len([r for r in history() if r.get("sent") == "alpha"])
+            push(leader, "Post to #alpha: Public hello!", private=True)
+            assert wait("sent", "alpha", before+1)["post"]["body"] == "Public hello!"
+            assert wait("private_post", leader, 3)["private_text"] == "Posted in #alpha."
+            push(leader, "Could you post a welcome message in #alpha?", private=True)
+            assert wait("sent", "alpha", before+2)["post"]["body"] == "Welcome, everyone!"
+            assert wait("private_post", leader, 4)["private_text"] == "Posted in #alpha."
+            push(leader, "/say #general do not send", private=True)
+            assert "couldn't confirm" in wait("private_post", leader, 5)["private_text"]
+            push(leader, "/say #alpha refused", private=True)
+            assert "couldn't confirm" in wait("private_post", leader, 6)["private_text"]
+            push(leader, "Post to #alpha: uncertain", private=True)
+            assert wait("sent","alpha",before+3)["post"]["body"] == "uncertain"
+            assert "couldn't confirm" in wait("private_post", leader, 7)["private_text"]
+            # Force a private 403 after a successful public write. Neither side is replayed.
+            push(leader, "Post to #alpha: private receipt will fail", private=True)
+            assert wait("sent", "alpha", before+4)["post"]["body"] == "private receipt will fail"
+            assert wait("private_post", leader, 8)["private_text"] == "Posted in #alpha."
+            push(leader, "Post to #alpha: impostor", sender=str(uuid.uuid4()), private=True)
+            assert not any(r.get("post",{}).get("body") in ("do not send","impostor") for r in history())
             assert len(private_turns) == 2 and len({r["turn"] for r in private_turns}) == 1
             assert any(row["body"]=="older private message" for row in private_turns[0]["prompt"]["recent_private_context"])
             assert private_turns[0]["turn"] not in {r["turn"] for r in turns}
@@ -143,7 +164,10 @@ def check(directory):
             assert "Public posting approval: approved." in diagnostic and "Public posting: enabled" in diagnostic
             assert "[owner DM] you: older private message" in diagnostic
             assert "read-only conversation; check /status ROOM" in diagnostic
-            assert diagnostic.count("received a new message") == 2
+            assert "[owner DM] delivery unconfirmed (HTTP 403, event_id " in diagnostic
+            assert diagnostic.count("received a new message") == 8
+            assert "[owner DM] public post status delivery: delivery unconfirmed (HTTP 403" in diagnostic
+            assert sum(r.get("post", {}).get("body") == "private receipt will fail" for r in history()) == 1
         finally:
             if proc.poll() is None:
                 proc.kill()

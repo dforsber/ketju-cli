@@ -19,6 +19,7 @@ pub struct Options {
 }
 pub enum Input {
     Goal(String),
+    OwnerPost(String, tokio::sync::oneshot::Sender<Result<()>>),
     Say(String),
     Posting,
     Status,
@@ -36,12 +37,12 @@ pub async fn follow(
     alias: String,
     profile: Profile,
     opts: Arc<Options>,
-    mut commands: mpsc::Receiver<Input>,
+    (mut commands, command_handle): (mpsc::Receiver<Input>, mpsc::WeakSender<Input>),
     changes: mpsc::Sender<Membership>,
     generation: Uuid,
 ) -> Result<()> {
     let channel = Channel::connect(&opts.mcp, &opts.profile_dir, &profile).await?;
-    opts.live_rooms.register(&alias, &channel);
+    opts.live_rooms.register(&alias, &channel, command_handle);
     let schedule =
         crate::schedule::Schedule::open(&opts.profile_dir, &profile, channel.id, channel.clone())?;
     let inbox = Arc::new(crate::inbox::Inbox::default());
@@ -81,6 +82,7 @@ pub async fn follow(
     let mut model = None;
     let mut updates = VecDeque::<Value>::new();
     loop {
+        let mut owner_post = None;
         let (trigger, reply, candidates, allow_other_leaves) = tokio::select! {
             Some(result) = private.join_next(), if !private.is_empty() => {
                 if result.is_err() { eprintln!("[owner DM] listener stopped"); }
@@ -128,6 +130,10 @@ pub async fn follow(
                 Some(Input::Say(text)) => {
                     if let Err(e) = channel.post(&text, None, &[]).await { eprintln!("[{alias}] {e:#}"); }
                     continue;
+                }
+                Some(Input::OwnerPost(task, receipt)) => {
+                    owner_post = Some(receipt);
+                    (json!({"public_post_request": task}), None, Vec::new(), false)
                 }
                 Some(Input::Goal(goal)) => (json!({"operator_goal": goal}), None, Vec::new(), true),
             },
@@ -218,6 +224,14 @@ pub async fn follow(
             }
         };
         updates.clear();
+        if let Some(receipt) = owner_post {
+            let result = match decision.message {
+                Some(text) => channel.post(&text, None, &[]).await,
+                None => Err(anyhow::anyhow!("no public text was composed")),
+            };
+            let _ = receipt.send(result);
+            continue;
+        }
         let contains_thread = trigger["channel_messages"]
             .as_array()
             .is_some_and(|rows| rows.iter().any(|r| r["thread_root"].is_string()));

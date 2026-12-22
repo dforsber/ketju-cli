@@ -21,10 +21,10 @@ impl Typing {
             while rx.changed().await.is_ok() {
                 let mut next = *rx.borrow_and_update();
                 loop {
-                    if shown != next {
-                        if let Some(root) = shown.take() {
-                            let _ = hint(&channel, destination, root, false).await;
-                        }
+                    if shown != next
+                        && let Some(root) = shown.take()
+                    {
+                        let _ = hint(&channel, destination, root, false).await;
                     }
                     let Some(root) = next else { break };
                     if !hint(&channel, destination, root, true).await {

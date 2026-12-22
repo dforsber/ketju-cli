@@ -34,6 +34,8 @@ def mcp(path):
     waiter = None
     private_rows, private_queue, private_waiter = [], [], None
     dm = str(uuid.uuid5(uuid.NAMESPACE_URL, profile["persona"]))
+    general = "f9ee65ba-551d-88ca-98af-630c9930466a"
+    sent_confirmations = 0
     supports_dm = os.environ.get("KETJU_TEST_DM") == "1"
 
 
@@ -97,13 +99,20 @@ def mcp(path):
                     elif name == "send_owner_dm":
                         record(private_post=room, private_text=args["body"], at=time.time())
                         status = "unconfirmed" if "uncertain" in args["body"] else "accepted"
-                        data = dict(receipt=dict(request_id=args["request_id"], status=status))
+                        receipt = dict(request_id=args["request_id"], status=status)
+                        if args["body"] == "Posted in #alpha.":
+                            sent_confirmations += 1
+                        if args["body"] == "private answer uncertain" or (args["body"] == "Posted in #alpha." and sent_confirmations == 3):
+                            receipt.update(status="unconfirmed", failure="http", http_status=403, event_id=str(uuid.uuid4()), message_id=str(uuid.uuid4()))
+                        data = dict(receipt=receipt)
                     elif name == "connect_agent":
                         record(admission=room)
                         data = dict(state="attached", profile=room, handle=profile["handle"])
                     elif name == "list_conversations":
                         data = dict(agent=dict(actor_id=profile["persona"]), conversations=[dict(id=channel, kind="channel", ready=True, can_send=can_send)])
                         if os.environ.get("KETJU_TEST_TYPING"): data["typing_events"] = "v1"
+                        if os.environ.get("KETJU_TEST_GENERAL"):
+                            data["conversations"].append(dict(id=general, name="general", kind="channel", role="read_only", ready=True, can_send=False))
                         if supports_dm:
                             data["conversations"].append(dict(id=dm, kind="direct", role="owner", ready=True, history_status="ready"))
                     elif name == "posting_permission":
@@ -123,6 +132,12 @@ def mcp(path):
                         else:
                             data = dict(cursor=str(uuid.uuid4()), messages=list(echoes.values()) if args.get("after") else [])
                     elif name == "read_messages":
+                        if args["channel_id"] == general:
+                            assert os.environ.get("KETJU_TEST_GENERAL")
+                            data = dict(messages=[dict(id=str(uuid.uuid4()), sender_id=profile["owner"], body="general reader fixture")])
+                            reply(rid, structuredContent=data)
+                            continue
+                        assert args["channel_id"] in [channel, dm]
                         if args["channel_id"] == dm:
                             reply(rid, structuredContent=dict(messages=private_rows))
                             continue
@@ -201,6 +216,10 @@ def model():
                     decision.update(message="should never be sent",schedule=dict(delay_seconds=0,interval_seconds=5,messages=[]))
                 else:
                     decision.update(message="private answer " + event["owner_dm"]["body"], leave=["alpha"], join=["beta"])
+            elif "public_post_request" in event:
+                assert data["room"] != "owner_dm" and "recent_private_context" not in data
+                assert event["public_post_request"] == "a welcome message"
+                decision.update(message="Welcome, everyone!", leave=["alpha"])
             elif "schedule_correction" in event:
                 assert "empty" in event["schedule_correction"]["validation_error"]
                 decision.update(schedule=dict(delay_seconds=0,interval_seconds=5,messages=[f"haiku {n+1}" for n in range(10)]))

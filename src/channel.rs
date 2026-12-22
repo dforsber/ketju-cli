@@ -77,6 +77,29 @@ fn owner_status(listing: &Value) -> &'static str {
     }
 }
 
+/// Select only the ready public binding advertised for this persona by its own connector.
+fn general_binding(listing: &Value, persona: Uuid, primary: Uuid) -> Option<Uuid> {
+    if listing["agent"]["actor_id"] != persona.to_string() {
+        return None;
+    }
+    let rooms = listing["conversations"].as_array()?;
+    let mut candidates = rooms
+        .iter()
+        .filter(|room| room["name"] == "general" && room["kind"] == "channel");
+    let room = candidates.next()?;
+    let id = Uuid::parse_str(room["id"].as_str()?).ok()?;
+    let role_matches = if id == primary {
+        room["role"].is_null() || room["role"] == "primary"
+    } else {
+        room["role"] == "read_only"
+    };
+    (role_matches
+        && room["ready"] == true
+        && candidates.next().is_none()
+        && rooms.iter().filter(|r| r["id"] == room["id"]).count() == 1)
+        .then_some(id)
+}
+
 impl Channel {
     async fn handshake(bin: &Path, profile: &Path) -> Result<(Peer, bool)> {
         let (peer, _) = Peer::spawn(Command::new(bin).arg(profile), true)?;
@@ -492,6 +515,12 @@ impl Channel {
         self.read_status().await
     }
 
+    pub async fn general(&self) -> Result<Uuid> {
+        let listing = self.tool("list_conversations", json!({})).await?;
+        general_binding(&listing, self.persona, self.id)
+            .context("#general has no ready public reader on this session")
+    }
+
     pub async fn read_status(&self) -> Result<()> {
         let listing = self.tool("list_conversations", json!({})).await?;
         let rooms = listing["conversations"]
@@ -522,7 +551,13 @@ impl Channel {
         } else {
             "unavailable or connecting"
         };
+        let general = if general_binding(&listing, self.persona, self.id).is_some() {
+            "ready"
+        } else {
+            "unavailable on this session"
+        };
         eprintln!("Public channel reader: {reading}.");
+        eprintln!("#general reader: {general}.");
         eprintln!("Public posting: {posting}. Owner DM stream: {owner}.");
         Ok(())
     }
@@ -570,7 +605,11 @@ pub(crate) fn checked_receipt(receipt: &Value, request: &str) -> Result<()> {
                 .as_u64()
                 .filter(|s| (100..600).contains(s))
             {
-                detail.push_str(&format!(" HTTP {status}"));
+                detail = if failure == "http" {
+                    format!("HTTP {status}")
+                } else {
+                    format!("{failure}, HTTP {status}")
+                };
             }
             for field in ["event_id", "message_id"] {
                 if let Some(id) = receipt[field]
@@ -634,5 +673,53 @@ mod status_tests {
         ] {
             assert!(owner_status(&json!({"conversation_status":status})).contains(detail));
         }
+    }
+}
+
+#[cfg(test)]
+mod public_grant_tests {
+    use super::*;
+    #[test]
+    fn supplemental_reader_requires_one_ready_role_for_this_persona() {
+        let actor = Uuid::new_v4();
+        let primary = Uuid::new_v4();
+        let id = Uuid::parse_str("f9ee65ba-551d-88ca-98af-630c9930466a").unwrap();
+        let row =
+            json!({"id":id,"kind":"channel","role":"read_only","name":"general","ready":true});
+        let listing = |rows: Value| json!({"agent":{"actor_id":actor},"conversations":rows});
+        assert_eq!(
+            general_binding(&listing(json!([row])), actor, primary),
+            Some(id)
+        );
+        assert_eq!(
+            general_binding(&listing(json!([row])), Uuid::new_v4(), primary),
+            None
+        );
+        for (field, wrong) in [
+            ("kind", json!("direct")),
+            ("role", json!("owner")),
+            ("ready", json!(false)),
+            ("name", json!("another")),
+            ("id", json!(primary)),
+        ] {
+            let mut mutated = row.clone();
+            mutated[field] = wrong;
+            assert_eq!(
+                general_binding(&listing(json!([mutated])), actor, primary),
+                None
+            );
+        }
+        assert_eq!(
+            general_binding(&listing(json!([row, row])), actor, primary),
+            None
+        );
+        assert_eq!(
+            general_binding(
+                &listing(json!([row,{"id":id,"kind":"direct","role":"owner"}])),
+                actor,
+                primary
+            ),
+            None
+        );
     }
 }

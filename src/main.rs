@@ -4,6 +4,7 @@ mod coding;
 mod community;
 mod inbox;
 mod owner;
+mod owner_post;
 mod profile;
 mod rpc;
 mod schedule;
@@ -103,11 +104,20 @@ impl Community {
         let lock = profile::session_lock(&self.dir, &p)?;
         let generation = Uuid::new_v4();
         let (commands, rx) = mpsc::channel(16);
+        let command_handle = commands.downgrade();
         let name = room.to_owned();
         let opts = self.opts.clone();
         let changes = self.changes.clone();
         let abort = self.tasks.spawn(async move {
-            let result = community::follow(name.clone(), p, opts, rx, changes, generation).await;
+            let result = community::follow(
+                name.clone(),
+                p,
+                opts,
+                (rx, command_handle),
+                changes,
+                generation,
+            )
+            .await;
             (name, generation, result)
         });
         self.active.insert(
@@ -187,7 +197,10 @@ impl Community {
             }
             "/leave" => self.leave(room),
             "/ask" | "/say" | "/approve" | "/status" | "/inbox" => {
-                let joined = self.active.get(room).context("join that room first")?;
+                let joined = self
+                    .active
+                    .get(room.trim_start_matches('#'))
+                    .context("join that room first")?;
                 let input = match cmd {
                     "/approve" => Input::Posting,
                     "/status" => Input::Status,

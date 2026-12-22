@@ -15,7 +15,7 @@ from pathlib import Path
 requests = []
 workspace_mode = "--workspace-test" in sys.argv
 executed = False
-read_context = False
+public_reads = 0
 owner_reads = 0
 decision = json.dumps(dict(message="Local test reply", mention_ids=[], join=[], leave=[]))
 
@@ -35,7 +35,7 @@ class Model(BaseHTTPRequestHandler):
             self.send_error(404)
             return
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        global executed, read_context, owner_reads
+        global executed, public_reads, owner_reads
         requests.append(body)
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
@@ -55,13 +55,14 @@ class Model(BaseHTTPRequestHandler):
         ]
         names = [t.get("name") for t in body.get("tools", [])]
         function = None
-        owner_reader = any(t.get("name") == "read_channel_context" and "room" in t.get("parameters", {}).get("properties", {}) for t in body.get("tools", []))
-        if owner_reader and owner_reads < 2:
-            function, arguments = "read_channel_context", json.dumps({"room": "#alpha" if owner_reads == 0 else "unassigned"})
+        owner_reader = any(t.get("name") == "read_channel_context" and "enum" not in t.get("parameters", {}).get("properties", {}).get("room", {}) for t in body.get("tools", []))
+        if owner_reader and owner_reads < 3:
+            function, arguments = "read_channel_context", json.dumps({"room": ["#alpha", "#general", "unassigned"][owner_reads]})
             owner_reads += 1
-        elif names == ["read_channel_context"] and not read_context:
-            read_context = True
-            function, arguments = "read_channel_context", "{}"
+        elif not owner_reader and names == ["read_channel_context"] and public_reads < 2:
+            function = "read_channel_context"
+            arguments = json.dumps({} if public_reads == 0 else {"room": "#general"})
+            public_reads += 1
         elif workspace_mode and "exec_command" in names and not executed:
             executed = True
             command = "printf ketju > marker && printf ketju > " + shlex.quote(str(second / "marker"))
@@ -123,7 +124,7 @@ with tempfile.TemporaryDirectory() as work, ThreadingHTTPServer(("127.0.0.1", 0)
     if workspace_mode:
         first.mkdir();second.mkdir()
         args.extend(["--workspace",str(first),"--workspace",str(second),"--","-c",'model="private fixture model"'])
-    env = dict(os.environ, KETJU_TEST_DIR=work, KETJU_TEST_DM="1", KETJU_TEST_RETAINED="1" if workspace_mode else "")
+    env = dict(os.environ, KETJU_TEST_DIR=work, KETJU_TEST_DM="1", KETJU_TEST_GENERAL="1", KETJU_TEST_RETAINED="1" if workspace_mode else "")
     with subprocess.Popen(args, cwd=work, stdin=subprocess.PIPE, text=True, env=env) as child:
         try:
             for n in (1, 2):
@@ -137,18 +138,19 @@ with tempfile.TemporaryDirectory() as work, ThreadingHTTPServer(("127.0.0.1", 0)
                 pipe.write(json.dumps(dict(id=str(uuid.uuid4()), sender_id=owner, sender_name="visitor",
                                            sender_kind="human", body="A private question", mentioned=False, owner_dm=True)) + "\n")
             wait_until(lambda: count("private_post") == 1)
-            assert read_context and "history in alpha" in json.dumps([i for i in requests[1]["input"] if i.get("type") == "function_call_output"])
+            assert public_reads == 2 and "history in alpha" in json.dumps([i for i in requests[1]["input"] if i.get("type") == "function_call_output"])
+            assert "general reader fixture" in json.dumps([i for i in requests[2]["input"] if i.get("type") == "function_call_output"])
             if workspace_mode:
-                assert all([t.get("name") for t in r["tools"]]==["read_channel_context"] for r in requests[:3])
+                assert all([t.get("name") for t in r["tools"]]==["read_channel_context"] for r in requests[:4])
                 assert "retained history in alpha" in json.dumps(requests) and "deleted fixture text" not in json.dumps(requests)
                 assert requests[-1]["model"]=="private fixture model"
                 assert (first/"marker").read_text()==(second/"marker").read_text()=="ketju"
             else:
-                assert len(requests)==6 and [t.get("name") for t in requests[-1]["tools"]]==["read_channel_context"]
-                assert all([t.get("name") for t in r["tools"]]==["read_channel_context"] for r in requests[:3])
-            assert owner_reads == 2
-            private_outputs = json.dumps([i for r in requests[3:] for i in r["input"] if i.get("type") == "function_call_output"])
-            assert "history in alpha" in private_outputs and ("unavailable" in private_outputs.lower() or "no active listener" in private_outputs)
+                assert len(requests)==8 and [t.get("name") for t in requests[-1]["tools"]]==["read_channel_context"]
+                assert all([t.get("name") for t in r["tools"]]==["read_channel_context"] for r in requests[:4])
+            assert owner_reads == 3
+            private_outputs = json.dumps([i for r in requests[4:] for i in r["input"] if i.get("type") == "function_call_output"])
+            assert "history in alpha" in private_outputs and "general reader fixture" in private_outputs and ("unavailable" in private_outputs.lower() or "no active listener" in private_outputs)
             assert "channel_message" in json.dumps(requests[0]["input"])
             assert "Deployment help requested" not in json.dumps(requests[-1]), "public context in private turn"
             child.stdin.write("/quit\n")

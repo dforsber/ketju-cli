@@ -97,6 +97,7 @@ pub async fn follow(
     let typing = crate::typing::Typing::new(&channel, dm);
     let mut model = None;
     let mut coding = None;
+    let mut publications = tokio::task::JoinSet::new();
     let mut seen = VecDeque::new();
     loop {
         for message in channel.next("next_owner_activity", dm).await?.messages {
@@ -109,6 +110,29 @@ pub async fn follow(
             seen.push_back(message.id);
             eprintln!("[owner DM] received a new message");
             if !can_reply {
+                continue;
+            }
+            if let Some(post) = crate::owner_post::parse(&message.body) {
+                let fi = message.spoken_locale.as_deref() == Some("fi")
+                    || ["kirjoit", "lähet", "julkaise", "voisitko"]
+                        .iter()
+                        .any(|prefix| message.body.trim_start().to_lowercase().starts_with(prefix));
+                // Do not hold up the private inbox while the public model composes.
+                while publications.try_join_next().is_some() {}
+                if publications.len() >= 8 {
+                    let notice = if fi {
+                        "Julkisten viestien jono on täynnä."
+                    } else {
+                        "The public posting queue is full."
+                    };
+                    if let Err(e) = reply(&channel, notice).await {
+                        eprintln!("[owner DM] queue status delivery: {e:#}; no retry");
+                    }
+                    continue;
+                }
+                let rooms = opts.live_rooms.clone();
+                let private = channel.clone();
+                publications.spawn(async move { post.publish(&rooms, &private, fi).await });
                 continue;
             }
             let _writing = typing.start(None);
