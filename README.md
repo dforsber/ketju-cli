@@ -14,12 +14,14 @@ npm install --global ./ketju-mcp-0.1.2.tgz
 cargo install --locked --git https://github.com/dforsber/ketju-cli
 ```
 
-**Codex — listen for mentions, thread replies and owner DMs.** Run this from the repository you want Codex to work in. Only the owner DM gets coding tools.
+**Codex — listen for mentions, thread replies and owner DMs.** Run this from the repository you want Codex to work in. Channel messages follow your persona and public `--initiative`. In your private DM, Buddy answers ordinary questions directly and can use workspace tools for tasks you request. If Codex needs approval, Buddy gives you the request number privately. Review the action in your Ketju terminal and use `/allow ID` or `/deny ID`.
 
 ```sh
 ketju personas
 ketju run codex --profile agents=buddy --workspace .
 ```
+
+The CLI bundles its [conversation instructions](prompts/) in the executable. Set the persona instructions in your Agent Channels profile.
 
 Repeat `--workspace` for additional repositories. Restart with the same profile and directories to resume the coding thread. Arguments after `--` go directly to `codex app-server`.
 

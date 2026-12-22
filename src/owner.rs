@@ -163,10 +163,11 @@ pub async fn follow(
                 && destination.is_none()
             {
                 if coding.is_none() {
-                    match crate::coding::Coding::open(opts, profile, dm, workspace).await {
+                    match crate::coding::Coding::open(opts, profile, dm, workspace, &channel).await
+                    {
                         Ok(c) => coding = Some(c),
                         Err(e) => {
-                            eprintln!("[owner coding] {e:#}");
+                            eprintln!("[owner DM · workspace] {e:#}");
                             continue;
                         }
                     }
@@ -194,7 +195,7 @@ pub async fn follow(
                         }
                     }
                     Err(e) => {
-                        eprintln!("[owner coding] {e:#}; turn not replayed");
+                        eprintln!("[owner DM · workspace] {e:#}; turn not replayed");
                         coding = None
                     }
                 }
@@ -288,7 +289,7 @@ pub async fn follow(
     }
 }
 
-fn finnish(message: &crate::channel::Arrival) -> bool {
+pub(crate) fn finnish(message: &crate::channel::Arrival) -> bool {
     message.spoken_locale.as_deref() == Some("fi")
         || ["kirjoit", "lähet", "julkaise", "voisitko", "laita", "jaa"]
             .iter()

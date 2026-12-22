@@ -183,6 +183,29 @@ def check(directory):
             if proc.poll() is None:
                 proc.kill()
 
+    events.write_text("")
+    workspace_args = [sys.argv[1], "run", "codex", "--profile-dir", str(directory), "--profile", "alpha",
+                      "--mcp-bin", fixture, "--codex-bin", fixture, "--workspace", str(directory)]
+    with terminal.open("w") as log, subprocess.Popen(workspace_args, env=env, stdin=subprocess.PIPE, stderr=log, text=True) as proc:
+        try:
+            wait("dm_wait", "alpha")
+            push("alpha", "Check my workspace", private=True)
+            notice = wait("private_post", "alpha")["private_text"]
+            assert "request 1" in notice and "LOCAL_ONLY" not in notice
+            assert not any("local_denial" in row or "sent" in row for row in history())
+            proc.stdin.write("/deny 1\n")
+            proc.stdin.flush()
+            assert wait("private_post", "alpha", 2)["private_text"] == "Understood."
+            assert sum("local_denial" in r for r in history()) == 1
+            assert sum("admission" in r for r in history()) == 1
+            assert terminal.read_text().count("echo LOCAL_ONLY") == 1
+            proc.stdin.write("/quit\n")
+            proc.stdin.flush()
+            assert proc.wait(timeout=4) == 0
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
 
 with tempfile.TemporaryDirectory() as work:
     check(Path(work))

@@ -76,7 +76,7 @@ def mcp(path):
                     record(legacy=room)
                 reply(rid, protocolVersion="2025-11-25", capabilities={"experimental": caps})
             elif method == "tools/list":
-                reply(rid, tools=([{"name":"set_typing"}] if os.environ.get("KETJU_TEST_TYPING") else []) + [{"name":"next_channel_activity"},{"name":"posting_permission"}] + ([{"name":"read_messages","inputSchema":{"properties":{"message_id":{"type":"string"}}}}] if os.environ.get("KETJU_TEST_EXACT") else []) + ([{"name":"open_owner_activity"}] if supports_dm else []))
+                reply(rid, tools=([{"name": "resume_fixture_tool"}] if os.environ.get("KETJU_TEST_RESUME_TOOL") else []) + ([{"name":"set_typing"}] if os.environ.get("KETJU_TEST_TYPING") else []) + [{"name":"next_channel_activity"},{"name":"posting_permission"}] + ([{"name":"read_messages","inputSchema":{"properties":{"message_id":{"type":"string"}}}}] if os.environ.get("KETJU_TEST_EXACT") else []) + ([{"name":"open_owner_activity"}] if supports_dm else []))
             else:
                 name = msg["params"]["name"]
                 args = msg["params"]["arguments"]
@@ -198,12 +198,31 @@ def model():
         if method == "initialize":
             output(dict(id=rid, result={}))
         elif method == "thread/start":
+            if p.get("sandbox") == "workspace-write":
+                assert p["approvalPolicy"] == "on-request" and p["approvalsReviewer"] == "user"
+                instructions = p["developerInstructions"]
+                assert "Answer conversational questions directly" in instructions
+                assert "posting_permission" in instructions and "next_owner_activity" in instructions
+                output(dict(id=rid, result=dict(thread=dict(id=thread))))
+                continue
             assert p["isolatedDynamicTools"] and [t["name"] for t in p["dynamicTools"]] in ([], ["read_channel_context"]) and p["approvalPolicy"] == "never"
             record(thread=thread)
             output(dict(id=rid, result=dict(thread=dict(id=thread), isolatedDynamicTools=True)))
         elif method == "turn/start":
             assert p["threadId"] == thread
             turn = str(uuid.uuid4())
+            if "outputSchema" not in p:
+                output(dict(id=rid, result=dict(turn=dict(id=turn))))
+                output(dict(id="local-approval", method="item/commandExecution/requestApproval",
+                            params=dict(threadId=thread, turnId=turn, reason="fixture reason",
+                                        command="echo LOCAL_ONLY", commandActions=[dict(command="echo LOCAL_ONLY")])))
+                decision = json.loads(next(sys.stdin))
+                assert decision["id"] == "local-approval" and decision["result"]["decision"] == "decline"
+                record(local_denial=True)
+                output(dict(method="item/completed", params=dict(threadId=thread, turnId=turn,
+                            item=dict(type="agentMessage", phase="final_answer", text="Understood."))))
+                output(dict(method="turn/completed", params=dict(threadId=thread, turn=dict(id=turn, status="completed"))))
+                continue
             data = json.loads(p["input"][0]["text"])
             event = data["event"]
             record(turn=thread, prompt=data)

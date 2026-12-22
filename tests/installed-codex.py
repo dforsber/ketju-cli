@@ -150,6 +150,8 @@ with tempfile.TemporaryDirectory() as work, ThreadingHTTPServer(("127.0.0.1", 0)
                 assert all([t.get("name") for t in r["tools"]]==["read_channel_context"] for r in requests[:4])
                 assert "retained history in alpha" in json.dumps(requests) and "deleted fixture text" not in json.dumps(requests)
                 assert requests[-1]["model"]=="private fixture model"
+                assert "Answer conversational questions directly" in json.dumps(requests[-1])
+                assert "posting_permission" in json.dumps(requests[-1])
                 assert (first/"marker").read_text()==(second/"marker").read_text()=="ketju"
             else:
                 assert len(requests)==8 and [t.get("name") for t in requests[-1]["tools"]]==["read_channel_context"]
@@ -173,15 +175,16 @@ with tempfile.TemporaryDirectory() as work, ThreadingHTTPServer(("127.0.0.1", 0)
             if workspace_mode:
                 state,=list((directory/"ketju").glob("*.thread"))
                 thread=json.loads(state.read_text())["thread"]
-                with subprocess.Popen(args,cwd=work,stdin=subprocess.PIPE,text=True,env=env) as restarted:
+                with subprocess.Popen(args,cwd=work,stdin=subprocess.PIPE,text=True,env=dict(env, KETJU_TEST_RESUME_TOOL="1")) as restarted:
                     wait_until(lambda: count("dm_open")>=2)
                     with (directory/"alpha").open("w") as pipe:
                         pipe.write(json.dumps(dict(id=str(uuid.uuid4()),sender_id=owner,sender_name="owner",sender_kind="human",body="Continue the previous private task",mentioned=False,owner_dm=True))+"\n")
                     wait_until(lambda: count("private_post")==3)
-                    assert json.loads(state.read_text())["thread"]==thread
-                    assert "A private question" in json.dumps(requests[-1])
                     restarted.stdin.write("/quit\n");restarted.stdin.flush()
                     assert restarted.wait(timeout=5)==0
+                    assert json.loads(state.read_text())["thread"]==thread
+                    assert "A private question" in json.dumps(requests[-1])
+                    assert "resume_fixture_tool" in json.dumps(requests[-1])
                 print("Installed Codex edited both workspaces and resumed its private thread after restart.")
             else:
                 print("Two public turns and a separate private DM passed with channel-scoped reads and an isolated owner DM.")

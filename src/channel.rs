@@ -54,6 +54,7 @@ pub struct Channel {
     peer: Peer,
     pub(crate) id: Uuid,
     persona: Uuid,
+    pub(crate) connector_tools: String,
     exact_lookup: bool,
     pub(crate) typing_events: bool,
     pub(crate) owner_activity: bool,
@@ -154,6 +155,7 @@ impl Channel {
             peer,
             id: p.channel,
             persona: p.persona,
+            connector_tools: String::new(),
             exact_lookup: false,
             typing_events: false,
             owner_activity: false,
@@ -200,6 +202,19 @@ impl Channel {
                                 tool["name"] == "read_messages"
                                     && tool["inputSchema"]["properties"]["message_id"].is_object()
                             });
+                            channel.connector_tools = offered
+                                .iter()
+                                .filter_map(|tool| tool["name"].as_str())
+                                .filter(|name| {
+                                    !name.is_empty()
+                                        && name.len() <= 128
+                                        && name.bytes().all(|c| {
+                                            c.is_ascii_alphanumeric()
+                                                || matches!(c, b'_' | b'-' | b'.')
+                                        })
+                                })
+                                .collect::<Vec<_>>()
+                                .join(", ");
                             channel.posting_control = has("posting_permission");
                             channel.set_posting(room["can_send"] == true);
                             let posting = if room["can_send"] == true {

@@ -142,7 +142,12 @@ impl Workspace {
             .send(allowed)
             .map_err(|_| anyhow::anyhow!("request has ended"))
     }
-    pub async fn approve(&self, method: &str, params: &Value) -> Result<Value> {
+    pub async fn approve(
+        &self,
+        method: &str,
+        params: &Value,
+        notify: impl FnOnce(u64),
+    ) -> Result<Value> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         self.approvals.lock().unwrap().insert(id, tx);
@@ -153,8 +158,32 @@ impl Workspace {
             }
         }
         let _pending = Pending(self, id);
-        // JSON string escaping prevents terminal control sequences in commands.
-        eprintln!("[owner coding] {method} {params}\nLocal decision: /allow {id} or /deny {id}");
+        // Preserve the actual requested action, including any extra permission scope,
+        // once. JSON escaping keeps untrusted commands out of terminal control sequences.
+        let mut detail = params.clone();
+        if let Some(fields) = detail.as_object_mut() {
+            for field in [
+                "threadId",
+                "turnId",
+                "itemId",
+                "startedAtMs",
+                "availableDecisions",
+                "proposedExecpolicyAmendment",
+            ] {
+                fields.remove(field);
+            }
+            if fields.get("command").is_some_and(Value::is_string) {
+                fields.remove("commandActions");
+            }
+        }
+        eprintln!("[owner DM · workspace] Approval requested ({method})");
+        if let Some(fields) = detail.as_object() {
+            for (field, value) in fields {
+                eprintln!("  {field}: {value}");
+            }
+        }
+        eprintln!("Local decision: /allow {id} or /deny {id}");
+        notify(id);
         let allowed = rx.await.unwrap_or(false);
         Ok(if method == "item/permissions/requestApproval" {
             json!({"permissions":if allowed { params["permissions"].clone() } else {json!({})}, "scope":"turn"})
