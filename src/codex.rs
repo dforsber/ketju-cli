@@ -66,6 +66,28 @@ pub(crate) fn app_server(bin: &Path, args: &[std::ffi::OsString]) -> Command {
         .args(["--listen", "stdio://"]);
     command
 }
+/// Check native option syntax before room admission. Leave option parsing to
+/// the installed Codex, so newer app-server flags work without a Ketju release.
+pub(crate) async fn check_app_server_args(bin: &Path, args: &[std::ffi::OsString]) -> Result<()> {
+    if args.is_empty() {
+        return Ok(());
+    }
+    let mut command = app_server(bin, args);
+    command
+        .arg("--help")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let status = tokio::time::timeout(Duration::from_secs(8), command.status())
+        .await
+        .context("Codex did not finish checking its app-server options")?
+        .with_context(|| format!("could not start Codex at {}", bin.display()))?;
+    ensure!(
+        status.success(),
+        "the installed Codex rejected the app-server arguments after '--'. For supported options, run 'codex app-server --help'."
+    );
+    Ok(())
+}
 // The owner can inspect only the same persona's already-connected public rooms.
 #[derive(Clone, Default)]
 pub struct LiveRooms(Arc<Mutex<BTreeMap<String, Weak<Channel>>>>);

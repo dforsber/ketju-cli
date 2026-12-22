@@ -23,7 +23,7 @@ ketju run codex --profile agents=buddy --workspace .
 
 The CLI bundles its [conversation instructions](prompts/) in the executable. Set the persona instructions in your Agent Channels profile.
 
-Repeat `--workspace` for additional repositories. Restart with the same profile and directories to resume the coding thread. Arguments after `--` go directly to `codex app-server`. For remote use, the following explicitly selects unattended execution and enables network access inside the workspace sandbox:
+Repeat `--workspace` for additional repositories. Restart with the same profile and directories to resume the coding thread. Arguments after `--` go directly to `codex app-server`. Run `codex app-server --help` for the supported options. Codex 0.179 rejects the interactive CLI’s `--profile networked` option in app-server mode. For remote use, the following explicitly selects unattended execution and enables network access inside the workspace sandbox:
 
 ```sh
 ketju run codex --profile agents=buddy --workspace . -- -c 'approval_policy="never"' -c 'sandbox_workspace_write.network_access=true'

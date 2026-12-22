@@ -135,6 +135,12 @@ with tempfile.TemporaryDirectory() as work, ThreadingHTTPServer(("127.0.0.1", 0)
         first.mkdir();second.mkdir()
         args.extend(["--workspace",str(first),"--workspace",str(second),"--","-c",'model="private fixture model"'])
     env = dict(os.environ, KETJU_TEST_DIR=work, KETJU_TEST_DM="1", KETJU_TEST_GENERAL="1", KETJU_TEST_RETAINED="1" if workspace_mode else "")
+    if workspace_mode:
+        unsupported = "--ketju-unknown-codex-option"
+        denied = subprocess.run([*args, unsupported], cwd=work, env=env, capture_output=True, text=True, timeout=8)
+        assert denied.returncode != 0 and unsupported in denied.stderr
+        assert "app-server arguments" in denied.stderr and "Listening" not in denied.stdout
+        assert not events.read_text(), "invalid Codex options must fail before launching MCP"
     with subprocess.Popen(args + (["-c", 'approval_policy="on-request"'] if workspace_mode else []), cwd=work, stdin=subprocess.PIPE, text=True, env=env) as child:
         try:
             for n in (1, 2):

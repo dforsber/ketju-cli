@@ -282,6 +282,7 @@ async fn main() -> Result<()> {
             .is_none_or(|s| !s.trim().is_empty() && s.len() <= 2048),
         "provide an initiative goal up to 2048 bytes"
     );
+    codex::check_app_server_args(&codex_bin, &codex_args).await?;
     let dir = profile::directory(profile_dir)?;
     let configured = configuration(&dir, profiles)?;
     let names: Vec<_> = configured.keys().cloned().collect();
