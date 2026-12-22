@@ -43,7 +43,7 @@ def check(directory):
 
     args = [sys.argv[1], "run", "codex", "--profile-dir", str(directory), "--profile", "alpha",
             "--profile", "beta", "--mcp-bin", fixture, "--codex-bin", fixture, "--initiative", "Help with open questions"]
-    env = dict(os.environ, KETJU_TEST_DIR=str(directory), KETJU_TEST_DM="1")
+    env = dict(os.environ, KETJU_TEST_DIR=str(directory), KETJU_TEST_DM="1", KETJU_TEST_TYPING="1")
     terminal = directory / "terminal"
     with terminal.open("w") as log, subprocess.Popen(args, env=env, stdin=subprocess.PIPE, stderr=log, text=True) as proc:
         def command(line):
@@ -57,6 +57,7 @@ def check(directory):
             locked = subprocess.run(args, env=env, capture_output=True, timeout=4)
             assert locked.returncode != 0 and b"already follows" in locked.stderr
             assert not any("sent" in r for r in history())
+            assert not any("typing" in r for r in history())
             command("/join #alpha")
             command("/status alpha")
             wait("permission_status", "alpha")
@@ -124,6 +125,9 @@ def check(directory):
             assert wait("private_post", leader, 2)["private_text"] == "private answer uncertain"
             push(leader, "public followup", True)
             wait("sent", leader, 4 if leader == "alpha" else 3)
+            assert any(r.get("writing") and r["dm"] for r in history())
+            assert any(r.get("writing") and not r["dm"] for r in history())
+            assert any(r.get("writing") is False for r in history())
             private_turns = [r for r in history() if "owner_dm" in r.get("prompt", {}).get("event", {})]
             assert len(private_turns) == 2 and len({r["turn"] for r in private_turns}) == 1
             assert any(row["body"]=="older private message" for row in private_turns[0]["prompt"]["recent_private_context"])

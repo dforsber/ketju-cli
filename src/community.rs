@@ -77,6 +77,7 @@ pub async fn follow(
     let mut history = Box::pin(channel.recent());
     let mut awaiting_history = true;
     let mut seen = VecDeque::new();
+    let typing = crate::typing::Typing::new(&channel, channel.id);
     let mut model = None;
     let mut updates = VecDeque::<Value>::new();
     loop {
@@ -171,6 +172,18 @@ pub async fn follow(
                 (event, parent, ids, false)
             }
         };
+        let addressed = trigger
+            .get("mention")
+            .or_else(|| trigger.get("thread_reply"));
+        let _writing = (channel.can_post()
+            && (addressed.is_some() || trigger.get("operator_goal").is_some()))
+        .then(|| {
+            typing.start(
+                addressed
+                    .and_then(|m| m["thread_root"].as_str())
+                    .and_then(|id| Uuid::parse_str(id).ok()),
+            )
+        });
         let starting = model.is_none();
         let context = if starting { &recent } else { &updates };
         let input = json!({"room":alias,"public_posting_last_observed":channel.can_post(),"initiative_goal":opts.initiative,"configured_rooms":opts.rooms,"followed_rooms": *opts.joined.lock().expect("room state"),"recent_channel_context":context,"event":trigger});

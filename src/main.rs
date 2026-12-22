@@ -7,6 +7,7 @@ mod owner;
 mod profile;
 mod rpc;
 mod schedule;
+mod typing;
 mod workspace;
 
 use anyhow::{Context, Result, ensure};

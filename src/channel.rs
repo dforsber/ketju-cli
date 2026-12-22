@@ -55,6 +55,7 @@ pub struct Channel {
     pub(crate) id: Uuid,
     persona: Uuid,
     exact_lookup: bool,
+    pub(crate) typing_events: bool,
     pub(crate) owner_activity: bool,
     posting_control: bool,
     posting_enabled: std::sync::atomic::AtomicBool,
@@ -131,6 +132,7 @@ impl Channel {
             id: p.channel,
             persona: p.persona,
             exact_lookup: false,
+            typing_events: false,
             owner_activity: false,
             posting_control: false,
             posting_enabled: false.into(),
@@ -168,6 +170,8 @@ impl Channel {
                                 has("next_channel_activity"),
                                 "MCP channel reader unavailable"
                             );
+                            channel.typing_events =
+                                listing["typing_events"] == "v1" && has("set_typing");
                             channel.owner_activity = has("open_owner_activity");
                             channel.exact_lookup = offered.iter().any(|tool| {
                                 tool["name"] == "read_messages"

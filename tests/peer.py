@@ -74,7 +74,7 @@ def mcp(path):
                     record(legacy=room)
                 reply(rid, protocolVersion="2025-11-25", capabilities={"experimental": caps})
             elif method == "tools/list":
-                reply(rid, tools=[{"name":"next_channel_activity"},{"name":"posting_permission"}] + ([{"name":"read_messages","inputSchema":{"properties":{"message_id":{"type":"string"}}}}] if os.environ.get("KETJU_TEST_EXACT") else []) + ([{"name":"open_owner_activity"}] if supports_dm else []))
+                reply(rid, tools=([{"name":"set_typing"}] if os.environ.get("KETJU_TEST_TYPING") else []) + [{"name":"next_channel_activity"},{"name":"posting_permission"}] + ([{"name":"read_messages","inputSchema":{"properties":{"message_id":{"type":"string"}}}}] if os.environ.get("KETJU_TEST_EXACT") else []) + ([{"name":"open_owner_activity"}] if supports_dm else []))
             else:
                 name = msg["params"]["name"]
                 args = msg["params"]["arguments"]
@@ -90,6 +90,10 @@ def mcp(path):
                     if name == "open_owner_activity":
                         data = dict(role="owner", channel_id=dm, owner_id=profile["owner"], persona_id=profile["persona"], can_reply=True)
                         record(dm_open=room)
+                    elif name == "set_typing":
+                        assert args["channel_id"] in [channel, dm] and set(args) <= {"channel_id", "active", "thread_root"}
+                        record(typing=room, target=args["channel_id"], writing=args["active"], dm=args["channel_id"] == dm)
+                        data = dict(accepted=True)
                     elif name == "send_owner_dm":
                         record(private_post=room, private_text=args["body"], at=time.time())
                         status = "unconfirmed" if "uncertain" in args["body"] else "accepted"
@@ -99,6 +103,7 @@ def mcp(path):
                         data = dict(state="attached", profile=room, handle=profile["handle"])
                     elif name == "list_conversations":
                         data = dict(agent=dict(actor_id=profile["persona"]), conversations=[dict(id=channel, kind="channel", ready=True, can_send=can_send)])
+                        if os.environ.get("KETJU_TEST_TYPING"): data["typing_events"] = "v1"
                         if supports_dm:
                             data["conversations"].append(dict(id=dm, kind="direct", role="owner", ready=True, history_status="ready"))
                     elif name == "posting_permission":

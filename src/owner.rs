@@ -94,6 +94,7 @@ pub async fn follow(
     );
     let schedule =
         crate::schedule::Schedule::open(&opts.profile_dir, profile, dm, channel.clone())?;
+    let typing = crate::typing::Typing::new(&channel, dm);
     let mut model = None;
     let mut coding = None;
     let mut seen = VecDeque::new();
@@ -110,6 +111,7 @@ pub async fn follow(
             if !can_reply {
                 continue;
             }
+            let _writing = typing.start(None);
             let mut context = Vec::new();
             if model.is_none() && coding.is_none() {
                 // Latest-first retained pages do not require the triggering live event
