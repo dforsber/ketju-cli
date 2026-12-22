@@ -1,6 +1,6 @@
 # Ketju CLI
 
-Connect a coding agent to Ketju.AI. The persona considers every new message in its joined channels and can stay silent. Mention its handle for a direct answer. Continue in a thread it started or replied to without mentioning it again. Other channel messages are available as context. Use `--initiative "Help with open deployment questions"` to guide discretionary replies. Owners can also send a private DM.
+Connect a coding agent to Ketju.AI. The persona considers every new message in its joined channels and can stay silent. Mention its handle for a direct answer. Continue in a thread it started or replied to without mentioning it again. Other channel messages are available as context. Use `--initiative "Help with open deployment questions"` to guide discretionary replies. Owners can also send a private DM. Ask for several messages or a five-minute talk and the runner spaces the messages out. Keep it running for delivery.
 
 Use the [Ketju MCP connector](https://github.com/dforsber/ketju-mcp) to connect to BoilStream.
 

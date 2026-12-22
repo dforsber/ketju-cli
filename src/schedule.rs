@@ -22,15 +22,26 @@ pub struct Plan {
     pub interval_seconds: u64,
     pub messages: VecDeque<String>,
 }
+pub const SCHEDULING_GUIDANCE: &str = "When asked to use several or many messages, choose a short series and a natural interval yourself if the owner gives no numbers. For a request to talk for a duration, continue the current topic as spoken segments covering approximately that duration. For five minutes, for example, use ten roughly thirty-second segments, about 55–70 words each, starting now at thirty-second intervals. Adjust for the requested topic, language, length and pace. Each entry is one complete message. Put the actual content in the entries; a single acknowledgement or one combined text does not fulfill the request. Default brevity applies to ordinary replies.";
+
+const MAX_MESSAGES: usize = 32;
+const MAX_DELAY: u64 = 30 * 86400;
+const MAX_INTERVAL: u64 = 86400;
+
 impl Plan {
-    fn validate(&self) -> Result<()> {
+    pub fn validate(&self) -> Result<()> {
         ensure!(
-            !self.messages.is_empty() && self.messages.len() <= 32,
-            "schedule requires 1–32 messages"
+            !self.messages.is_empty(),
+            "schedule is empty; provide the text of each message"
         );
         ensure!(
-            self.delay_seconds <= 30 * 86400
-                && self.interval_seconds <= 86400
+            self.messages.len() <= MAX_MESSAGES,
+            "schedule contains {} messages; the limit is {MAX_MESSAGES}",
+            self.messages.len()
+        );
+        ensure!(
+            self.delay_seconds <= MAX_DELAY
+                && self.interval_seconds <= MAX_INTERVAL
                 && (self.messages.len() == 1 || self.interval_seconds >= 1),
             "invalid schedule interval or delay"
         );
@@ -43,7 +54,20 @@ impl Plan {
         Ok(())
     }
     pub fn schema() -> Value {
-        json!({"type":"object","properties":{"delay_seconds":{"type":"integer"},"interval_seconds":{"type":"integer"},"messages":{"type":"array","items":{"type":"string"}}},"required":["delay_seconds","interval_seconds","messages"],"additionalProperties":false})
+        json!({
+            "type": "object",
+            "properties": {
+                "delay_seconds": {"type":"integer", "minimum":0, "maximum":MAX_DELAY},
+                "interval_seconds": {"type":"integer", "minimum":0, "maximum":MAX_INTERVAL},
+                "messages": {
+                    "type":"array", "minItems":1, "maxItems":MAX_MESSAGES,
+                    "description":"One fully written text per delivery, in sending order.",
+                    "items":{"type":"string", "minLength":1, "maxLength":8192}
+                }
+            },
+            "required":["delay_seconds","interval_seconds","messages"],
+            "additionalProperties":false
+        })
     }
 }
 #[derive(Clone, Deserialize, Serialize)]

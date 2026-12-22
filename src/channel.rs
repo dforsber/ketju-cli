@@ -25,6 +25,31 @@ pub struct Arrival {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spoken_locale: Option<String>,
 }
+#[derive(Clone, Debug, Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MemberAction {
+    Joined,
+    Left,
+}
+
+#[derive(Clone, Debug, Deserialize, serde::Serialize)]
+pub struct MemberChange {
+    pub member_id: Uuid,
+    pub action: MemberAction,
+}
+
+#[derive(Clone, Debug, Deserialize, serde::Serialize)]
+pub enum RoomActivity {
+    Message(Arrival),
+    Membership(MemberChange),
+}
+
+#[derive(Deserialize)]
+pub struct ActivityBatch {
+    pub messages: Vec<Arrival>,
+    #[serde(default)]
+    pub membership: Vec<MemberChange>,
+}
 pub struct Channel {
     peer: Peer,
     pub(crate) id: Uuid,
@@ -246,13 +271,17 @@ impl Channel {
     }
     pub async fn forward(&self, incoming: std::sync::Arc<crate::inbox::Inbox>) -> Result<()> {
         loop {
-            for event in self.next("next_channel_activity", self.id).await? {
-                incoming.push(event)?;
+            let batch = self.next("next_channel_activity", self.id).await?;
+            for row in batch.messages {
+                incoming.push(RoomActivity::Message(row))?;
+            }
+            for change in batch.membership {
+                incoming.push(RoomActivity::Membership(change))?;
             }
         }
     }
 
-    pub(crate) async fn next(&self, tool: &str, target: Uuid) -> Result<Vec<Arrival>> {
+    pub(crate) async fn next(&self, tool: &str, target: Uuid) -> Result<ActivityBatch> {
         let result = self
             .peer
             .wait("tools/call", json!({"name":tool,"arguments":{}}))
@@ -265,15 +294,18 @@ impl Channel {
         if data["dropped"].as_u64().unwrap_or(0) > 0 {
             eprintln!("Channel activity exceeded the bounded queue. Some events were skipped.");
         }
-        let rows: Vec<Arrival> = serde_json::from_value(data["messages"].clone())?;
+        let batch: ActivityBatch = serde_json::from_value(data)?;
         ensure!(
-            rows.len() <= 25
-                && rows
+            batch.membership.len() <= 25
+                && (target == self.id || batch.membership.is_empty())
+                && batch.messages.len() <= 25
+                && batch
+                    .messages
                     .iter()
                     .all(|r| r.body.len() <= 32768 && r.sender_name.len() <= 512),
             "invalid activity batch"
         );
-        Ok(rows)
+        Ok(batch)
     }
     pub async fn post(&self, text: &str, reply: Option<Uuid>, targets: &[Uuid]) -> Result<()> {
         self.post_rich(text, reply, targets, None, None).await

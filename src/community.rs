@@ -118,29 +118,38 @@ pub async fn follow(
                 Some(Input::Goal(goal)) => (json!({"operator_goal": goal}), None, Vec::new(), true),
             },
             batch = inbox.receive() => {
-                let mut rows = batch?;
+                let mut rows = Vec::new();
+                let mut membership = Vec::new();
+                for item in batch? {
+                    match item {
+                        crate::channel::RoomActivity::Message(row) => rows.push(row),
+                        crate::channel::RoomActivity::Membership(change) => membership.push(change),
+                    }
+                }
                 rows.retain(|row| {
                     if row.sender_id == profile.persona || seen.contains(&row.id) { return false; }
                     if seen.len() == 512 { seen.pop_front(); }
                     seen.push_back(row.id);
                     true
                 });
-                let Some(first) = rows.first() else { continue };
+                if rows.is_empty() && membership.is_empty() { continue; }
                 for row in &rows {
                     if recent.len() >= 12 { recent.pop_front(); }
                     recent.push_back(json!({"id":row.id,"sender_id":row.sender_id,"thread_root":row.thread_root,
                         "body":row.body.chars().take(2000).collect::<String>()}));
                 }
                 let ids = rows.iter().map(|r| r.id).collect();
-                let (event, parent) = if rows.len() > 1 {
-                    (json!({"channel_messages":rows}), None)
-                } else if first.mentioned {
-                    (json!({"mention":first}), Some(first.id))
-                } else if first.thread_reply && first.sender_kind == "human" {
-                    (json!({"thread_reply":first}), Some(first.id))
-                } else {
-                    (json!({"channel_message":first}), Some(first.id))
+                let (mut event, parent) = match rows.as_slice() {
+                    [] => (json!({}), None),
+                    [one] if one.mentioned => (json!({"mention":one}), Some(one.id)),
+                    [one] if one.thread_reply && one.sender_kind == "human" =>
+                        (json!({"thread_reply":one}), Some(one.id)),
+                    [one] => (json!({"channel_message":one}), Some(one.id)),
+                    _ => (json!({"channel_messages":rows}), None),
                 };
+                if !membership.is_empty() {
+                    event["channel_membership"] = json!(membership);
+                }
                 (event, parent, ids, false)
             }
         };

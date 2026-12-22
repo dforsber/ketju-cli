@@ -131,7 +131,8 @@ def mcp(path):
             reply(private_waiter, structuredContent=dict(channel_id=dm, messages=private_queue, dropped=0))
             private_queue, private_waiter = [], None
         if waiter is not None and arrived:
-            reply(waiter, structuredContent=dict(channel_id=channel, messages=arrived, dropped=0))
+            changes = [r["membership"] for r in arrived if "membership" in r]
+            reply(waiter, structuredContent=dict(channel_id=channel, messages=[r for r in arrived if "membership" not in r], membership=changes, dropped=0))
             arrived, waiter = [], None
 
 
@@ -158,9 +159,16 @@ def model():
             decision = dict(message=None, mention_ids=[], join=[], leave=[])
             if "owner_dm" in event:
                 if event["owner_dm"]["body"] == "schedule ten":
-                    decision.update(schedule=dict(delay_seconds=0,interval_seconds=5,messages=[f"haiku {n+1}" for n in range(10)]))
+                    plan = p["outputSchema"]["properties"]["schedule"]["anyOf"][0]
+                    assert plan["properties"]["messages"]["minItems"] == 1
+                    decision.update(message="should never be sent",schedule=dict(delay_seconds=0,interval_seconds=5,messages=[]))
                 else:
                     decision.update(message="private answer " + event["owner_dm"]["body"], leave=["alpha"], join=["beta"])
+            elif "schedule_correction" in event:
+                assert "empty" in event["schedule_correction"]["validation_error"]
+                decision.update(schedule=dict(delay_seconds=0,interval_seconds=5,messages=[f"haiku {n+1}" for n in range(10)]))
+            elif "channel_membership" in event:
+                record(roster=data["room"], changes=event["channel_membership"])
             elif "mention" in event:
                 row = event["mention"]
                 if row["body"].endswith("slow"):

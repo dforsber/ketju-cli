@@ -106,6 +106,14 @@ def check(directory):
                 other = "alpha" if r["prompt"]["room"] == "beta" else "beta"
                 assert f"ordinary {other}" not in str(r["prompt"])
                 assert f"history in {other}" not in str(r["prompt"])
+            with (directory / "alpha").open("w") as pipe:
+                changes = [{"member_id":owner,"action":action} for action in ("joined","left")]
+                for change in changes:
+                    pipe.write(json.dumps({"membership":change}) + "\n")
+            end = time.monotonic() + 4
+            while time.monotonic() < end and len([change for row in history() if row.get("roster") == "alpha" for change in row["changes"]]) < 2:
+                time.sleep(.025)
+            assert [change for row in history() if row.get("roster") == "alpha" for change in row["changes"]] == changes
             leader = [r["dm_open"] for r in history() if "dm_open" in r][-1]
             push(leader, "own echo", sender=persona, private=True)
             push(leader, "other actor", sender=str(uuid.uuid4()), private=True)

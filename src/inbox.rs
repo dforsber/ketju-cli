@@ -1,6 +1,6 @@
 // One live room, one consumer. A slow model never stalls the MCP read while
 // local storage is available. Temporary spill files have no pathname.
-use crate::channel::Arrival;
+use crate::channel::RoomActivity;
 use anyhow::{Result, ensure};
 use std::{collections::VecDeque, fs::File, io::Write, os::unix::fs::FileExt, sync::Mutex};
 use tokio::sync::Notify;
@@ -12,7 +12,7 @@ pub struct Inbox {
 }
 #[derive(Default)]
 struct Queue {
-    memory: VecDeque<Arrival>,
+    memory: VecDeque<RoomActivity>,
     spill: VecDeque<Segment>,
     bytes: u64,
 }
@@ -22,12 +22,12 @@ struct Segment {
     end: u64,
 }
 impl Inbox {
-    pub fn push(&self, row: Arrival) -> Result<()> {
+    pub fn push(&self, row: RoomActivity) -> Result<()> {
         self.queue.lock().unwrap().push(row)?;
         self.ready.notify_one();
         Ok(())
     }
-    pub async fn receive(&self) -> Result<Vec<Arrival>> {
+    pub async fn receive(&self) -> Result<Vec<RoomActivity>> {
         loop {
             let mut rows = Vec::new();
             {
@@ -45,7 +45,7 @@ impl Inbox {
     }
 }
 impl Queue {
-    fn push(&mut self, row: Arrival) -> Result<()> {
+    fn push(&mut self, row: RoomActivity) -> Result<()> {
         if self.spill.is_empty() && self.memory.len() < 32 {
             self.memory.push_back(row);
             return Ok(());
@@ -72,7 +72,7 @@ impl Queue {
         self.bytes += size;
         Ok(())
     }
-    fn pop(&mut self) -> Result<Option<Arrival>> {
+    fn pop(&mut self) -> Result<Option<RoomActivity>> {
         if let Some(row) = self.memory.pop_front() {
             return Ok(Some(row));
         }
@@ -94,12 +94,13 @@ impl Queue {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::channel::Arrival;
     use uuid::Uuid;
     #[tokio::test]
     async fn burst_survives_slow_consumer_in_order() {
         let q = Inbox::default();
         for n in 0..400 {
-            q.push(Arrival {
+            q.push(RoomActivity::Message(Arrival {
                 id: Uuid::from_u128(n),
                 sender_id: Uuid::nil(),
                 sender_name: String::new(),
@@ -109,7 +110,7 @@ mod tests {
                 thread_root: None,
                 thread_reply: false,
                 spoken_locale: None,
-            })
+            }))
             .unwrap();
         }
         for start in (0..400).step_by(8) {
@@ -118,7 +119,7 @@ mod tests {
                 batch
                     .iter()
                     .enumerate()
-                    .all(|(i, r)| r.id.as_u128() == start + i as u128)
+                    .all(|(i, r)| matches!(r, RoomActivity::Message(row) if row.id.as_u128() == start + i as u128))
             );
         }
         assert!(q.queue.lock().unwrap().spill.is_empty());

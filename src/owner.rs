@@ -93,7 +93,7 @@ pub async fn follow(channel: Arc<Channel>, profile: &Profile, opts: &Options) ->
     let mut coding = None;
     let mut seen = VecDeque::new();
     loop {
-        for message in channel.next("next_owner_activity", dm).await? {
+        for message in channel.next("next_owner_activity", dm).await?.messages {
             if message.sender_id != profile.owner || seen.contains(&message.id) {
                 continue;
             }
@@ -203,6 +203,13 @@ pub async fn follow(channel: Arc<Channel>, profile: &Profile, opts: &Options) ->
                 && let Err(e) = schedule.add(plan)
             {
                 eprintln!("[owner DM] schedule refused: {e:#}");
+                let notice = match message.spoken_locale.as_deref() {
+                    Some("fi") => "Viestien ajastusta ei voitu vahvistaa.",
+                    _ => "I couldn’t confirm the message schedule.",
+                };
+                if let Err(error) = reply(&channel, notice).await {
+                    eprintln!("[owner DM] schedule status delivery failed: {error:#}; no retry");
+                }
                 continue;
             }
             // Only private text is actionable. A model cannot choose the destination.
