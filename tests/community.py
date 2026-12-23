@@ -213,6 +213,7 @@ def check(directory):
     workspace_args = [sys.argv[1], "run", "codex", "--profile-dir", str(directory), "--profile", "alpha",
                       "--mcp-bin", fixture, "--codex-bin", fixture, "--workspace", str(directory)]
     # First run an explicitly interactive thread, then resume it unattended.
+    env["KETJU_TEST_LIVE_ONLY"] = "1"
     for interactive in (True, False):
         events.write_text("")
         args = workspace_args + (["--", "-c", 'approval_policy="on-request"'] if interactive else [])
@@ -229,6 +230,7 @@ def check(directory):
                 assert wait("private_post", "alpha", 2 if interactive else 1)["private_text"] == "Understood."
                 assert sum("local_denial" in r for r in history()) == 1
                 assert sum("admission" in r for r in history()) == 1
+                assert not any("private_history" in r for r in history())
                 assert terminal.read_text().count("echo LOCAL_ONLY") == int(interactive)
                 assert ("Local decision:" in terminal.read_text()) == interactive
                 assert not any("sent" in r for r in history())

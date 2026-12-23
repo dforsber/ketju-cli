@@ -91,6 +91,8 @@ def mcp(path):
                 else:
                     if name == "open_owner_activity":
                         data = dict(role="owner", channel_id=dm, owner_id=profile["owner"], persona_id=profile["persona"], can_reply=True)
+                        if os.environ.get("KETJU_TEST_LIVE_ONLY"):
+                            data["retained_history"] = False
                         record(dm_open=room)
                     elif name == "set_typing":
                         assert args["channel_id"] in [channel, dm] and set(args) <= {"channel_id", "active", "thread_root"}

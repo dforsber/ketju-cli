@@ -83,6 +83,8 @@ pub async fn follow(
         "unexpected owner DM binding"
     );
     let can_reply = binding["can_reply"] == true;
+    // Older connectors omit the capability. Preserve their existing history path.
+    let retained_history = binding["retained_history"].as_bool().unwrap_or(true);
     eprintln!(
         "[owner DM] listening as @{} ({})",
         profile.handle,
@@ -180,10 +182,14 @@ pub async fn follow(
             {
                 // Latest-first retained pages do not require the triggering live event
                 // to have reached cold storage. Only the live feed starts work.
-                let past = channel.retained(dm, None).await;
+                let past = if retained_history {
+                    Some(channel.retained(dm, None).await.map(|page| page.0))
+                } else {
+                    None
+                };
                 let live = channel.context(dm, 0).await;
                 let mut ids = std::collections::HashSet::new();
-                for rows in [past.map(|page| page.0), live] {
+                for rows in past.into_iter().chain(std::iter::once(live)) {
                     match rows {
                         Ok(rows) => {
                             for row in participants_only(rows, profile) {

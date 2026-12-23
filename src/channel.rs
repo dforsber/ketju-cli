@@ -811,6 +811,9 @@ pub(crate) fn checked_receipt(receipt: &Value, request: &str) -> Result<()> {
         .as_u64()
         .filter(|s| (100..600).contains(s))
     {
+        if receipt["operation"] == "bind" {
+            bail!("server could not prepare the sender (HTTP {status} at /h2/bind, {reason}); no message data was submitted");
+        }
         bail!("message was not sent (HTTP {status}, {reason})");
     }
     bail!("message was not sent ({reason})")
