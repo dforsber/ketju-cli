@@ -192,6 +192,29 @@ def check(directory):
                 assert received["thread_root"] == widget and received["private_text"].endswith(body)
             assert all(wait("private_post", leader, n)["thread_root"] is None for n in [1,2])
 
+            # Lose the MCP subprocess while both remote reads are parked.
+            # Use beta so the alpha admission assertions still cover isolation.
+            before = sum(r.get("join") == "beta" for r in history())
+            private_before = sum("private_post" in r for r in history())
+            public_before = sum("sent" in r for r in history())
+            with (directory / "beta").open("w") as pipe:
+                pipe.write(json.dumps({"disconnect_fixture": True}) + "\n")
+            wait("join", "beta", before + 1)
+            wait("admission", "beta", before + 1)
+            # The replacement transport takes its own posting decision.
+            command("/status beta")
+            command("/say beta fresh after recovery")
+            until = time.monotonic() + 8
+            while not any(r.get("post", {}).get("body") == "fresh after recovery" for r in history()):
+                assert time.monotonic() < until, terminal.read_text()
+                time.sleep(.02)
+            assert sum("private_post" in r for r in history()) == private_before
+            assert sum("sent" in r for r in history()) == public_before + 1
+            leader = [r["dm_wait"] for r in history() if "dm_wait" in r][-1]
+            count = sum(r.get("private_post") == leader for r in history())
+            push(leader, "fresh DM after recovery", private=True)
+            assert wait("private_post", leader, count + 1)["private_text"] == "private answer fresh DM after recovery"
+
             command("/quit")
             assert proc.wait(timeout=3) == 0
             diagnostic = terminal.read_text()
@@ -203,7 +226,7 @@ def check(directory):
             assert "[owner DM] you: older private message" in diagnostic
             assert "read-only conversation; check /status ROOM" in diagnostic
             assert "[owner DM] delivery unconfirmed (HTTP 403, binding_expired, 2026-12-22T19:00:00.000Z, event_id " in diagnostic
-            assert diagnostic.count("received a new message") == 15 + len(payloads)
+            assert diagnostic.count("received a new message") == 16 + len(payloads)
             assert "[owner DM] public post status delivery: delivery unconfirmed (HTTP 403" in diagnostic
             assert sum(r.get("post", {}).get("body") == "private receipt will fail" for r in history()) == 1
         finally:

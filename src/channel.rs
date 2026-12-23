@@ -61,10 +61,43 @@ pub struct Channel {
     exact_lookup: bool,
     pub(crate) typing_events: bool,
     pub(crate) owner_activity: bool,
+    pub(crate) owner_listening: std::sync::atomic::AtomicBool,
     posting_control: bool,
     posting_enabled: std::sync::atomic::AtomicBool,
     reply_only: std::sync::atomic::AtomicBool,
 }
+#[derive(Debug)]
+pub(crate) struct RetryRead;
+impl std::fmt::Display for RetryRead {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("reader connection interrupted")
+    }
+}
+impl std::error::Error for RetryRead {}
+
+pub(crate) fn transient_reader(error: &anyhow::Error) -> bool {
+    use std::io::ErrorKind::*;
+    error.is::<RetryRead>()
+        || error.is::<tokio::time::error::Elapsed>()
+        || error.downcast_ref::<std::io::Error>().is_some_and(|e| {
+            matches!(
+                e.kind(),
+                BrokenPipe | ConnectionReset | ConnectionAborted | TimedOut | UnexpectedEof
+            )
+        })
+}
+fn transient_admission(status: &Value) -> bool {
+    matches!(
+        status["reason"].as_str(),
+        Some("transport_unavailable" | "request_timeout")
+    ) || (matches!(status["reason"].as_str(), Some("session_unavailable"))
+        && matches!(
+            status["operation"].as_str(),
+            Some("discovery" | "resume" | "conversations" | "recover")
+        )
+        && matches!(status["http_status"].as_u64(), Some(500 | 502 | 503 | 504)))
+}
+
 fn owner_status(listing: &Value) -> &'static str {
     match listing["conversation_status"].as_str() {
         Some("owner_pair_unavailable") => {
@@ -180,7 +213,8 @@ impl Channel {
             peer,
             caps["ai.ketju/channel-activity"].is_object()
                 && caps["ai.ketju/owner-activity"].is_object()
-                && caps["ai.ketju/thread-replies"].is_object(),
+                && caps["ai.ketju/thread-replies"].is_object()
+                && caps["ai.ketju/reader-recovery"].is_object(),
         ))
     }
 
@@ -200,7 +234,7 @@ impl Channel {
             let (fresh, current) = Self::handshake(bin, &path).await?;
             ensure!(
                 current,
-                "the running MCP host does not support the required channel, thread and owner DM feeds. Close clients using the old connector and relaunch with the updated companion."
+                "the running MCP host does not support the required channel, thread and owner DM feeds (including reconnect support). Close clients using the old connector and relaunch with the updated companion."
             );
             peer = fresh;
         }
@@ -214,6 +248,7 @@ impl Channel {
             exact_lookup: false,
             typing_events: false,
             owner_activity: false,
+            owner_listening: false.into(),
             posting_control: false,
             posting_enabled: false.into(),
             reply_only: false.into(),
@@ -242,6 +277,12 @@ impl Channel {
                                 && (room["role"].is_null() || room["role"] == "primary"),
                             "expected the assigned public channel"
                         );
+                        if let Some(reason) = room["reader_error"].as_str() {
+                            if reason == "transport_unavailable" {
+                                return Err(RetryRead.into());
+                            }
+                            bail!("channel reader refused; check the grant or connector version");
+                        }
                         if room["ready"] == true {
                             let tools = channel.peer.call("tools/list", json!({})).await?;
                             let offered =
@@ -305,18 +346,33 @@ impl Channel {
                     }
                 }
                 Some("connecting") => {}
+                _ if transient_admission(&status) => {
+                    return Err(anyhow::Error::new(RetryRead).context(admission_error(&status)));
+                }
                 _ => bail!("{}", admission_error(&status)),
             }
-            ensure!(
-                Instant::now() < deadline,
-                "timed out waiting for channel admission"
-            );
+            if Instant::now() >= deadline {
+                if prompted {
+                    bail!("pairing was not completed");
+                }
+                return Err(anyhow::Error::new(RetryRead)
+                    .context("timed out waiting for channel admission"));
+            }
             tokio::time::sleep(Duration::from_millis(750)).await;
             status = channel.tool("connection_status", json!({})).await?;
         }
     }
     fn unpack(mut value: Value, name: &str) -> Result<Value> {
         if value["isError"] == true {
+            if matches!(
+                name,
+                "next_channel_activity" | "next_owner_activity" | "open_owner_activity"
+            ) && matches!(
+                value["structuredContent"]["reason"].as_str(),
+                Some("transport_unavailable" | "request_timeout")
+            ) {
+                return Err(RetryRead.into());
+            }
             let reason = value["content"][0]["text"].as_str().unwrap_or("");
             // Only fixed connector diagnostics are safe for the terminal.
             let reason = match reason {
@@ -613,7 +669,10 @@ impl Channel {
         self.reply_only.load(std::sync::atomic::Ordering::Relaxed)
     }
     fn set_posting(&self, room: &Value) {
-        self.reply_only.store(room["posting_mode"] == "reply", std::sync::atomic::Ordering::Relaxed);
+        self.reply_only.store(
+            room["posting_mode"] == "reply",
+            std::sync::atomic::Ordering::Relaxed,
+        );
         let enabled = room["can_send"] == true;
         self.posting_enabled
             .store(enabled, std::sync::atomic::Ordering::Relaxed);
@@ -656,7 +715,14 @@ impl Channel {
             .iter()
             .any(|r| r["role"] == "owner" && r["kind"] == "direct" && r["ready"] == true)
         {
-            "connected"
+            if self
+                .owner_listening
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                "connected and listening"
+            } else {
+                "stream ready; no active DM listener on this room"
+            }
         } else {
             owner_status(&listing)
         };
@@ -812,7 +878,9 @@ pub(crate) fn checked_receipt(receipt: &Value, request: &str) -> Result<()> {
         .filter(|s| (100..600).contains(s))
     {
         if receipt["operation"] == "bind" {
-            bail!("server could not prepare the sender (HTTP {status} at /h2/bind, {reason}); no message data was submitted");
+            bail!(
+                "server could not prepare the sender (HTTP {status} at /h2/bind, {reason}); no message data was submitted"
+            );
         }
         bail!("message was not sent (HTTP {status}, {reason})");
     }

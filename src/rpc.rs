@@ -1,6 +1,6 @@
 // Both child protocols use one JSON object per line. Each response belongs
 // to one request, including while a channel read is parked waiting for data.
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -17,7 +17,12 @@ use tokio::{
     sync::{Mutex as AsyncMutex, mpsc, oneshot},
     task::JoinHandle,
 };
-type Waiters = Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>;
+#[derive(Default)]
+struct Requests {
+    closed: bool,
+    waiting: HashMap<u64, oneshot::Sender<Value>>,
+}
+type Waiters = Arc<Mutex<Requests>>;
 type Writer = Arc<AsyncMutex<ChildStdin>>;
 pub struct Peer {
     stdin: Writer,
@@ -128,7 +133,7 @@ impl Peer {
                     (Some(id), None) => {
                         if let Some(tx) = id
                             .as_u64()
-                            .and_then(|id| pending.lock().unwrap().remove(&id))
+                            .and_then(|id| pending.lock().unwrap().waiting.remove(&id))
                         {
                             let _ = tx.send(msg);
                         }
@@ -155,7 +160,9 @@ impl Peer {
                     _ => {}
                 }
             }
-            pending.lock().unwrap().clear();
+            let mut requests = pending.lock().unwrap();
+            requests.closed = true;
+            requests.waiting.clear();
         });
         Ok((
             Self {
@@ -185,21 +192,29 @@ impl Peer {
             .with_context(|| format!("{method} timed out"))?
     }
     pub async fn wait(&self, method: &str, params: Value) -> Result<Value> {
-        ensure!(!self.reader.is_finished(), "local process disconnected");
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
-        self.waiters.lock().unwrap().insert(id, tx);
+        {
+            let mut requests = self.waiters.lock().unwrap();
+            if requests.closed {
+                return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe).into());
+            }
+            requests.waiting.insert(id, tx);
+        }
         struct Pending<'a>(&'a Waiters, u64);
         impl Drop for Pending<'_> {
             fn drop(&mut self) {
-                self.0.lock().unwrap().remove(&self.1);
+                self.0.lock().unwrap().waiting.remove(&self.1);
             }
         }
         let _pending = Pending(&self.waiters, id);
         let mut msg = self.request(method, params);
         msg["id"] = json!(id);
         write(&self.stdin, &msg).await?;
-        let mut result = rx.await.context("local process disconnected")?;
+        let mut result = rx
+            .await
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+            .context("local process disconnected")?;
         if let Some(error) = result.get("error") {
             bail!("{method} refused (code {})", error["code"])
         }

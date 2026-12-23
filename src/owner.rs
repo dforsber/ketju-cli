@@ -71,6 +71,7 @@ pub async fn follow(
     profile: &Profile,
     opts: &Options,
     primary: &str,
+    seen: &mut VecDeque<(Uuid, Uuid)>,
 ) -> Result<()> {
     let _lock = owner_lock(&opts.profile_dir, profile)?;
     let binding = channel.tool("open_owner_activity", json!({})).await?;
@@ -82,6 +83,12 @@ pub async fn follow(
             && binding["owner_id"] == profile.owner.to_string(),
         "unexpected owner DM binding"
     );
+    struct Listener<'a>(&'a std::sync::atomic::AtomicBool);
+    impl Drop for Listener<'_> {
+        fn drop(&mut self) {
+            self.0.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
     let can_reply = binding["can_reply"] == true;
     // Older connectors omit the capability. Preserve their existing history path.
     let retained_history = binding["retained_history"].as_bool().unwrap_or(true);
@@ -100,7 +107,6 @@ pub async fn follow(
     let mut model = None;
     let mut coding = None;
     let mut publications = tokio::task::JoinSet::new();
-    let mut seen = VecDeque::new();
     // Drain the connector independently of the model, with the same bounded
     // spill queue used for busy public rooms.
     let inbox = Arc::new(crate::inbox::Inbox::default());
@@ -108,6 +114,10 @@ pub async fn follow(
     let reader = channel.clone();
     let buffered = inbox.clone();
     feed.spawn(async move { reader.forward("next_owner_activity", dm, buffered).await });
+    let _listening = Listener(&channel.owner_listening);
+    channel
+        .owner_listening
+        .store(true, std::sync::atomic::Ordering::Relaxed);
     loop {
         let batch = tokio::select! {
             result = feed.join_next() => return result.context("owner reader ended")??,
@@ -117,13 +127,13 @@ pub async fn follow(
             let crate::channel::RoomActivity::Message(message) = item else {
                 continue;
             };
-            if message.sender_id != profile.owner || seen.contains(&message.id) {
+            if message.sender_id != profile.owner || seen.contains(&(dm, message.id)) {
                 continue;
             }
             if seen.len() == 512 {
                 seen.pop_front();
             }
-            seen.push_back(message.id);
+            seen.push_back((dm, message.id));
             eprintln!("[owner DM] received a new message");
             if !can_reply {
                 continue;

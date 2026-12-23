@@ -13,7 +13,7 @@ pub struct Options {
     pub live_rooms: crate::codex::LiveRooms,
     pub mcp: PathBuf,
     pub profile_dir: PathBuf,
-    pub owner_listener: tokio::sync::Mutex<()>,
+    pub owner_listener: tokio::sync::Mutex<VecDeque<(Uuid, Uuid)>>,
     pub codex: PathBuf,
     pub codex_args: Vec<std::ffi::OsString>,
     pub initiative: Option<String>,
@@ -41,6 +41,61 @@ pub async fn follow(
     changes: mpsc::Sender<Membership>,
     generation: Uuid,
 ) -> Result<()> {
+    let mut seen = VecDeque::new();
+    let mut ceiling = std::time::Duration::from_secs(2);
+    loop {
+        let started = tokio::time::Instant::now();
+        let result = attached(
+            alias.clone(),
+            profile.clone(),
+            opts.clone(),
+            &mut commands,
+            &mut seen,
+            changes.clone(),
+            generation,
+        )
+        .await;
+        opts.live_rooms.remove(&alias);
+        let Err(error) = result else { return Ok(()) };
+        if !crate::channel::transient_reader(&error) {
+            return Err(error);
+        }
+        // Only a failed reader is reopened. A completed command or send is never
+        // queued by this supervisor. Leaving the room cancels the entire task.
+        if started.elapsed() >= std::time::Duration::from_secs(60) {
+            ceiling = std::time::Duration::from_secs(2);
+        }
+        let half = ceiling.as_millis() as u64 / 2;
+        let jitter = Uuid::new_v4().as_u128() % u128::from(half);
+        let delay = std::time::Duration::from_millis(half + jitter as u64);
+        eprintln!(
+            "[{alias}] reader disconnected ({error:#}); reconnecting in {:.1}s",
+            delay.as_secs_f32()
+        );
+        let next = tokio::time::sleep(delay);
+        tokio::pin!(next);
+        loop {
+            tokio::select! {
+                _ = &mut next => break,
+                input = commands.recv() => {
+                    if input.is_none() { return Ok(()); }
+                    eprintln!("[{alias}] reconnecting; command was not run");
+                }
+            }
+        }
+        ceiling = (ceiling * 2).min(std::time::Duration::from_secs(30));
+    }
+}
+
+async fn attached(
+    alias: String,
+    profile: Profile,
+    opts: Arc<Options>,
+    commands: &mut mpsc::Receiver<Input>,
+    seen: &mut VecDeque<Uuid>,
+    changes: mpsc::Sender<Membership>,
+    generation: Uuid,
+) -> Result<()> {
     let channel = Channel::connect(&opts.mcp, &opts.profile_dir, &profile).await?;
     opts.live_rooms.register(&alias, &channel);
     let schedule =
@@ -64,13 +119,19 @@ pub async fn follow(
             alias.clone(),
         );
         private.spawn(async move {
-            let _slot = opts.owner_listener.lock().await;
-            if let Err(e) = crate::owner::follow(reader.clone(), &profile, &opts, &primary).await {
+            let mut seen = opts.owner_listener.lock().await;
+            if let Err(e) =
+                crate::owner::follow(reader.clone(), &profile, &opts, &primary, &mut seen).await
+            {
+                if crate::channel::transient_reader(&e) {
+                    return Err(e);
+                }
                 eprintln!("[owner DM] stopped: {e:#}");
                 if let Err(status) = reader.read_status().await {
                     eprintln!("[{primary}] could not read session status: {status:#}");
                 }
             }
+            Ok(())
         });
     } else {
         eprintln!(
@@ -81,14 +142,13 @@ pub async fn follow(
     let mut recent = VecDeque::<Value>::new();
     let mut history = Box::pin(channel.recent());
     let mut awaiting_history = true;
-    let mut seen = VecDeque::new();
     let typing = crate::typing::Typing::new(&channel, channel.id);
     let mut model = None;
     let mut updates = VecDeque::<Value>::new();
     loop {
         let (trigger, reply, candidates, allow_other_leaves, widget_thread) = tokio::select! {
             Some(result) = private.join_next(), if !private.is_empty() => {
-                if result.is_err() { eprintln!("[owner DM] listener stopped"); }
+                result.context("owner DM listener failed")??;
                 continue;
             }
             failure = feed.join_next() => {
@@ -258,7 +318,8 @@ pub async fn follow(
             continue;
         }
         let threaded = decision.schedule.as_ref().is_some_and(|p| p.threaded());
-        if !channel.replies_only() && let Some(plan) = decision.schedule
+        if !channel.replies_only()
+            && let Some(plan) = decision.schedule
             && let Err(e) = schedule.add_at(plan, reply)
         {
             eprintln!("[{alias}] schedule refused: {e:#}");
@@ -281,7 +342,9 @@ pub async fn follow(
                 Err(e) => eprintln!("[{alias}] {e:#}; no retry"),
             }
         }
-        if channel.replies_only() { continue; }
+        if channel.replies_only() {
+            continue;
+        }
         for (join, rooms) in [(true, decision.join), (false, decision.leave)] {
             for room in rooms {
                 if !opts.rooms.contains(&room) || (!join && room != alias && !allow_other_leaves) {

@@ -56,6 +56,8 @@ def mcp(path):
 
     for source, msg in frames():
         if source is pipe:
+            if msg.get("disconnect_fixture"):
+                return
             if "batch" in msg and os.environ.get("KETJU_TEST_THREADS"):
                 arrived.extend(msg["batch"])
                 echoes.update({row["id"]:row for row in msg["batch"]})
@@ -67,7 +69,7 @@ def mcp(path):
         elif "id" in msg:
             method, rid = msg["method"], msg["id"]
             if method == "initialize":
-                caps = {"ai.ketju/channel-activity": {}, "ai.ketju/owner-activity": {}, "ai.ketju/thread-replies": {}}
+                caps = {"ai.ketju/channel-activity": {}, "ai.ketju/owner-activity": {}, "ai.ketju/thread-replies": {}, "ai.ketju/reader-recovery": {}}
                 stamp = directory / "old-host"
                 if stamp.exists():
                     del caps["ai.ketju/owner-activity"]
