@@ -109,7 +109,7 @@ pub async fn follow(
     loop {
         let batch = tokio::select! {
             result = feed.join_next() => return result.context("owner reader ended")??,
-            batch = inbox.receive() => batch?,
+            batch = inbox.receive(false) => batch?,
         };
         for item in batch {
             let crate::channel::RoomActivity::Message(message) = item else {

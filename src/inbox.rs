@@ -28,12 +28,13 @@ impl Inbox {
         self.ready.notify_one();
         Ok(())
     }
-    pub async fn receive(&self) -> Result<Vec<RoomActivity>> {
+    pub async fn receive(&self, separate_replies: bool) -> Result<Vec<RoomActivity>> {
+        let limit = if separate_replies { 1 } else { 8 };
         loop {
             let mut rows = Vec::new();
             {
                 let mut queue = self.queue.lock().unwrap();
-                while rows.len() < 8 {
+                while rows.len() < limit {
                     let row = match queue.deferred.take() {
                         Some(row) => row,
                         None => match queue.pop()? {
@@ -130,8 +131,13 @@ mod tests {
             }))
             .unwrap();
         }
-        for start in (0..400).step_by(8) {
-            let batch = q.receive().await.unwrap();
+        // Each reply needs its own parent even when many visitors arrive together.
+        for n in 0..8 {
+            let one = q.receive(true).await.unwrap();
+            assert!(matches!(one.as_slice(), [RoomActivity::Message(event)] if event.id == Uuid::from_u128(n)));
+        }
+        for start in (8..400).step_by(8) {
+            let batch = q.receive(false).await.unwrap();
             assert!(
                 batch
                     .iter()

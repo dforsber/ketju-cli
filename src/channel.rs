@@ -63,6 +63,7 @@ pub struct Channel {
     pub(crate) owner_activity: bool,
     posting_control: bool,
     posting_enabled: std::sync::atomic::AtomicBool,
+    reply_only: std::sync::atomic::AtomicBool,
 }
 fn owner_status(listing: &Value) -> &'static str {
     match listing["conversation_status"].as_str() {
@@ -215,6 +216,7 @@ impl Channel {
             owner_activity: false,
             posting_control: false,
             posting_enabled: false.into(),
+            reply_only: false.into(),
         };
         let mut status = channel.tool("connect_agent", json!({})).await?;
         let deadline = Instant::now() + Duration::from_secs(180);
@@ -280,7 +282,7 @@ impl Channel {
                                 .collect::<Vec<_>>()
                                 .join(", ");
                             channel.posting_control = has("posting_permission");
-                            channel.set_posting(room["can_send"] == true);
+                            channel.set_posting(room);
                             let posting = if room["can_send"] == true {
                                 "enabled"
                             } else if room["checking_posting"] == true {
@@ -607,7 +609,12 @@ impl Channel {
         self.posting_enabled
             .load(std::sync::atomic::Ordering::Relaxed)
     }
-    fn set_posting(&self, enabled: bool) {
+    pub fn replies_only(&self) -> bool {
+        self.reply_only.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    fn set_posting(&self, room: &Value) {
+        self.reply_only.store(room["posting_mode"] == "reply", std::sync::atomic::Ordering::Relaxed);
+        let enabled = room["can_send"] == true;
         self.posting_enabled
             .store(enabled, std::sync::atomic::Ordering::Relaxed);
     }
@@ -637,7 +644,7 @@ impl Channel {
             .iter()
             .find(|r| r["id"] == self.id.to_string())
             .context("public channel unavailable")?;
-        self.set_posting(public["can_send"] == true);
+        self.set_posting(public);
         let posting = if public["can_send"] == true {
             "enabled"
         } else if public["checking_posting"] == true {

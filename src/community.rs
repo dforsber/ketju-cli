@@ -136,7 +136,7 @@ pub async fn follow(
                 }
                 Some(Input::Goal(goal)) => (json!({"operator_goal": goal}), None, Vec::new(), true, None),
             },
-            batch = inbox.receive() => {
+            batch = inbox.receive(channel.replies_only()) => {
                 let mut rows = Vec::new();
                 let mut membership = Vec::new();
                 for item in batch? {
@@ -156,6 +156,9 @@ pub async fn follow(
                     if recent.len() >= 12 { recent.pop_front(); }
                     recent.push_back(json!({"id":row.id,"sender_id":row.sender_id,"thread_root":row.thread_root,
                         "body":row.body.chars().take(2000).collect::<String>()}));
+                }
+                if channel.replies_only() && !rows.iter().any(|r| r.mentioned || r.thread_reply || r.widget_thread.is_some()) {
+                    continue;
                 }
                 let ids = rows.iter().flat_map(|r| [Some(r.id),r.thread_root].into_iter().flatten()).collect();
                 let (mut event, parent) = match rows.as_slice() {
@@ -194,7 +197,7 @@ pub async fn follow(
         });
         let starting = model.is_none();
         let context = if starting { &recent } else { &updates };
-        let input = json!({"room":alias,"public_posting_last_observed":channel.can_post(),"initiative_goal":opts.initiative,"configured_rooms":opts.rooms,"followed_rooms": *opts.joined.lock().expect("room state"),"recent_channel_context":context,"event":trigger});
+        let input = json!({"room":alias,"public_posting_last_observed":channel.can_post(),"text_replies_only":channel.replies_only(),"initiative_goal":opts.initiative,"configured_rooms":opts.rooms,"followed_rooms": *opts.joined.lock().expect("room state"),"recent_channel_context":context,"event":trigger});
         if starting {
             match Codex::start(
                 &opts.codex,
@@ -231,6 +234,7 @@ pub async fn follow(
             .is_some_and(|rows| rows.iter().any(|r| r["thread_root"].is_string()));
         let reply = match decision.reply_to {
             _ if widget_thread.is_some() => widget_thread,
+            Some(crate::codex::ReplyTarget::Channel) if channel.replies_only() => reply,
             Some(crate::codex::ReplyTarget::Channel) => None,
             Some(crate::codex::ReplyTarget::Message(target))
                 if candidates.contains(&target) || trigger.get("operator_goal").is_some() =>
@@ -250,8 +254,11 @@ pub async fn follow(
             }
             None => reply,
         };
+        if channel.replies_only() && reply.is_none() {
+            continue;
+        }
         let threaded = decision.schedule.as_ref().is_some_and(|p| p.threaded());
-        if let Some(plan) = decision.schedule
+        if !channel.replies_only() && let Some(plan) = decision.schedule
             && let Err(e) = schedule.add_at(plan, reply)
         {
             eprintln!("[{alias}] schedule refused: {e:#}");
@@ -274,6 +281,7 @@ pub async fn follow(
                 Err(e) => eprintln!("[{alias}] {e:#}; no retry"),
             }
         }
+        if channel.replies_only() { continue; }
         for (join, rooms) in [(true, decision.join), (false, decision.leave)] {
             for room in rooms {
                 if !opts.rooms.contains(&room) || (!join && room != alias && !allow_other_leaves) {
