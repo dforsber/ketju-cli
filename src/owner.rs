@@ -99,8 +99,22 @@ pub async fn follow(
     let mut coding = None;
     let mut publications = tokio::task::JoinSet::new();
     let mut seen = VecDeque::new();
+    // Drain the connector independently of the model, with the same bounded
+    // spill queue used for busy public rooms.
+    let inbox = Arc::new(crate::inbox::Inbox::default());
+    let mut feed = tokio::task::JoinSet::new();
+    let reader = channel.clone();
+    let buffered = inbox.clone();
+    feed.spawn(async move { reader.forward("next_owner_activity", dm, buffered).await });
     loop {
-        for message in channel.next("next_owner_activity", dm).await?.messages {
+        let batch = tokio::select! {
+            result = feed.join_next() => return result.context("owner reader ended")??,
+            batch = inbox.receive() => batch?,
+        };
+        for item in batch {
+            let crate::channel::RoomActivity::Message(message) = item else {
+                continue;
+            };
             if message.sender_id != profile.owner || seen.contains(&message.id) {
                 continue;
             }
@@ -112,13 +126,20 @@ pub async fn follow(
             if !can_reply {
                 continue;
             }
-            if let Some(post) = crate::owner_post::parse(&message.body) {
+            let root = message.widget_thread.or(message.thread_root);
+            if message.widget_thread.is_none()
+                && let Some(post) = crate::owner_post::parse(&message.body)
+            {
                 if opts.workspace.is_some()
                     && let Err(e) =
                         crate::coding::claim_publication(&opts.profile_dir, dm, message.id)
                 {
-                    if let Err(error) =
-                        reply(&channel, &format!("No new send to #{}. {e}", post.room)).await
+                    if let Err(error) = reply(
+                        &channel,
+                        root,
+                        &format!("No new send to #{}. {e}", post.room),
+                    )
+                    .await
                     {
                         eprintln!("[owner DM] publication status: {error:#}; no retry");
                     }
@@ -135,14 +156,17 @@ pub async fn follow(
                 continue;
             }
             let joined = opts.live_rooms.names();
-            let destination = if opts.workspace.is_some() {
+            let destination = if message.widget_thread.is_some() {
+                None
+            } else if opts.workspace.is_some() {
                 crate::owner_post::authorized_destination(&message.body, &joined)
             } else {
                 crate::owner_post::named_destination(&message.body, &joined)
             };
-            let _writing = typing.start(None);
+            let _writing = typing.start(root);
             let progress = crate::progress::Progress::new(
                 &channel,
+                root,
                 opts.workspace.is_some() && !opts.quiet_progress,
                 finnish(&message),
             );
@@ -212,6 +236,7 @@ pub async fn follow(
                 if crate::owner_post::has_private_download(&message.body) {
                     if let Err(e) = reply(
                         &channel,
+                        root,
                         &crate::owner_post::Missing::PrivateMedia
                             .question(&room, finnish(&message)),
                     )
@@ -245,6 +270,7 @@ pub async fn follow(
                         if selected.is_empty() {
                             if let Err(e) = reply(
                                 &channel,
+                                root,
                                 &crate::owner_post::Missing::Media
                                     .question(&room, finnish(&message)),
                             )
@@ -294,6 +320,7 @@ pub async fn follow(
                                     Err(_) => {
                                         reply(
                                             &channel,
+                                            root,
                                             &format!(
                                                 "Channel #{room} is no longer joined. Check /rooms."
                                             ),
@@ -316,7 +343,8 @@ pub async fn follow(
                         }
                         if let Some(missing) = proposal.missing {
                             if let Err(e) =
-                                reply(&channel, &missing.question(&room, finnish(&message))).await
+                                reply(&channel, root, &missing.question(&room, finnish(&message)))
+                                    .await
                             {
                                 eprintln!("[owner DM] publication question: {e:#}; no retry");
                             }
@@ -331,7 +359,7 @@ pub async fn follow(
                         } else {
                             format!("I couldn't prepare the message for #{room}.")
                         };
-                        if let Err(e) = reply(&channel, &notice).await {
+                        if let Err(e) = reply(&channel, root, &notice).await {
                             eprintln!("[owner DM] {e:#}; no retry");
                         }
                         continue;
@@ -373,14 +401,14 @@ pub async fn follow(
                         eprintln!("[owner DM] workspace publication: {e:#}; turn not replayed");
                         coding = None;
                     }
-                    if let Err(e) = reply(&channel, &post.notice(finnish(&message))).await {
+                    if let Err(e) = reply(&channel, root, &post.notice(finnish(&message))).await {
                         eprintln!("[owner DM] public posting status: {e:#}; no retry");
                     }
                     continue;
                 }
                 match result {
                     Ok(answer) => {
-                        if let Err(e) = reply_parts(&channel, &answer).await {
+                        if let Err(e) = reply_parts(&channel, root, &answer).await {
                             eprintln!("[owner DM] {e:#}; no retry")
                         }
                     }
@@ -405,14 +433,14 @@ pub async fn follow(
                 }
             };
             if let Some(plan) = decision.schedule
-                && let Err(e) = schedule.add(plan)
+                && let Err(e) = schedule.add_at(plan, root)
             {
                 eprintln!("[owner DM] schedule refused: {e:#}");
                 let notice = match message.spoken_locale.as_deref() {
                     Some("fi") => "Viestien ajastusta ei voitu vahvistaa.",
                     _ => "I couldn’t confirm the message schedule.",
                 };
-                if let Err(error) = reply(&channel, notice).await {
+                if let Err(error) = reply(&channel, root, notice).await {
                     eprintln!("[owner DM] schedule status delivery failed: {error:#}; no retry");
                 }
                 continue;
@@ -421,6 +449,7 @@ pub async fn follow(
             if let Some(text) = decision.message {
                 match reply_rich(
                     &channel,
+                    root,
                     &text,
                     decision.format.as_deref(),
                     decision.image_id,
@@ -458,6 +487,7 @@ async fn dispatch(
     message: &crate::channel::Arrival,
 ) {
     let fi = finnish(message);
+    let root = message.widget_thread.or(message.thread_root);
     // Do not hold up the private inbox while the public model composes.
     while publications.try_join_next().is_some() {}
     if publications.len() >= 8 {
@@ -466,21 +496,22 @@ async fn dispatch(
         } else {
             "The public posting queue is full."
         };
-        if let Err(e) = reply(channel, notice).await {
+        if let Err(e) = reply(channel, root, notice).await {
             eprintln!("[owner DM] queue status delivery: {e:#}; no retry");
         }
         return;
     }
     let rooms = rooms.clone();
     let private = channel.clone();
-    publications.spawn(async move { post.publish(&rooms, &private, fi).await });
+    publications.spawn(async move { post.publish(&rooms, &private, root, fi).await });
 }
 
-pub(crate) async fn reply(channel: &Channel, text: &str) -> Result<()> {
-    reply_rich(channel, text, None, None).await
+pub(crate) async fn reply(channel: &Channel, root: Option<Uuid>, text: &str) -> Result<()> {
+    reply_rich(channel, root, text, None, None).await
 }
 pub(crate) async fn reply_rich(
     channel: &Channel,
+    root: Option<Uuid>,
     text: &str,
     format: Option<&str>,
     image: Option<Uuid>,
@@ -491,24 +522,27 @@ pub(crate) async fn reply_rich(
     );
     let request = Uuid::new_v4().to_string();
     let mut args = json!({"request_id":request,"body":text});
+    if let Some(root) = root {
+        args["thread_root"] = json!(root);
+    }
     crate::channel::rich_args(&mut args, format, image)?;
     let result = channel.tool("send_owner_dm", args).await?;
     crate::channel::checked_receipt(&result["receipt"], &request)
 }
 
-async fn reply_parts(channel: &Channel, text: &str) -> Result<()> {
+async fn reply_parts(channel: &Channel, root: Option<Uuid>, text: &str) -> Result<()> {
     let mut start = 0;
     let mut count = 0;
     for (pos, c) in text.char_indices() {
         if count + c.len_utf16() > 8192 {
-            reply(channel, &text[start..pos]).await?;
+            reply(channel, root, &text[start..pos]).await?;
             start = pos;
             count = 0;
         }
         count += c.len_utf16();
     }
     if !text[start..].trim().is_empty() {
-        reply(channel, &text[start..]).await?
+        reply(channel, root, &text[start..]).await?
     }
     Ok(())
 }

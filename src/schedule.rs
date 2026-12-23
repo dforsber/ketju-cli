@@ -80,10 +80,10 @@ impl Plan {
         );
         Ok(())
     }
-    fn check_destination(&self, public: bool, parent: Option<Uuid>) -> Result<()> {
+    fn check_destination(&self, public: bool) -> Result<()> {
         self.validate()?;
         ensure!(
-            public || (parent.is_none() && !self.threaded()),
+            public || !self.threaded(),
             "thread schedules require a public room"
         );
         Ok(())
@@ -192,7 +192,7 @@ impl Schedule {
         );
         let public = target == channel.id;
         for s in &series {
-            s.plan.check_destination(public, s.reply_to)?
+            s.plan.check_destination(public)?
         }
         let state = Arc::new(State {
             path,
@@ -248,7 +248,7 @@ impl Schedule {
                 };
                 let (body, replies) = post.parts();
                 if target != channel.id {
-                    if let Err(e) = owner::reply(&channel, body).await {
+                    if let Err(e) = owner::reply(&channel, parent, body).await {
                         eprintln!("Scheduled private send {id}: {e:#}; no retry");
                     }
                     continue;
@@ -303,11 +303,8 @@ impl Schedule {
             public,
         })
     }
-    pub fn add(&self, plan: Plan) -> Result<Uuid> {
-        self.add_at(plan, None)
-    }
     pub fn add_at(&self, plan: Plan, reply_to: Option<Uuid>) -> Result<Uuid> {
-        plan.check_destination(self.public, reply_to)?;
+        plan.check_destination(self.public)?;
         ensure!(!self.worker.is_finished(), "scheduled delivery stopped");
         let id = Uuid::new_v4();
         self.state.change(|state| {
@@ -337,18 +334,12 @@ mod tests {
           "plan":{"delay_seconds":0,"interval_seconds":120,"messages":["first","second"]}}))
         .unwrap();
         assert!(series.reply_to.is_none());
-        assert!(series.plan.check_destination(false, None).is_ok());
-        assert!(
-            series
-                .plan
-                .check_destination(false, Some(Uuid::new_v4()))
-                .is_err()
-        );
+        assert!(series.plan.check_destination(false).is_ok());
         let plan: Plan = serde_json::from_value(json!({"delay_seconds":0,"interval_seconds":120,
             "messages":[{"body":"public","replies":["detail"]}]}))
         .unwrap();
-        assert!(plan.check_destination(false, None).is_err());
-        assert!(plan.check_destination(true, None).is_ok());
+        assert!(plan.check_destination(false).is_err());
+        assert!(plan.check_destination(true).is_ok());
     }
     #[test]
     fn in_flight_dependents_keep_their_reserved_queue_capacity() {

@@ -409,11 +409,17 @@ impl Missing {
 }
 
 impl Request {
-    pub async fn publish(self, rooms: &LiveRooms, private: &Channel, finnish: bool) {
+    pub async fn publish(
+        self,
+        rooms: &LiveRooms,
+        private: &Channel,
+        root: Option<uuid::Uuid>,
+        finnish: bool,
+    ) {
         let room = &self.room;
         if has_private_download(&self.text) {
             let notice = Missing::PrivateMedia.question(room, finnish);
-            if let Err(e) = reply(private, &notice).await {
+            if let Err(e) = reply(private, root, &notice).await {
                 eprintln!("[owner DM] media status delivery: {e:#}; no retry");
             }
             return;
@@ -440,7 +446,7 @@ impl Request {
                 }
             }
         };
-        if let Err(e) = reply(private, &notice).await {
+        if let Err(e) = reply(private, root, &notice).await {
             eprintln!("[owner DM] public post status delivery: {e:#}; no retry");
         }
     }

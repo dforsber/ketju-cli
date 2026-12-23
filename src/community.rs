@@ -49,7 +49,11 @@ pub async fn follow(
     let incoming = inbox.clone();
     let mut feed = JoinSet::new();
     let reader = channel.clone();
-    feed.spawn(async move { reader.forward(incoming).await });
+    feed.spawn(async move {
+        reader
+            .forward("next_channel_activity", reader.id, incoming)
+            .await
+    });
     // A public room and its private conversation progress independently.
     let mut private = JoinSet::new();
     if channel.owner_activity {
@@ -82,7 +86,7 @@ pub async fn follow(
     let mut model = None;
     let mut updates = VecDeque::<Value>::new();
     loop {
-        let (trigger, reply, candidates, allow_other_leaves) = tokio::select! {
+        let (trigger, reply, candidates, allow_other_leaves, widget_thread) = tokio::select! {
             Some(result) = private.join_next(), if !private.is_empty() => {
                 if result.is_err() { eprintln!("[owner DM] listener stopped"); }
                 continue;
@@ -130,7 +134,7 @@ pub async fn follow(
                     if let Err(e) = channel.post(&text, None, &[]).await { eprintln!("[{alias}] {e:#}"); }
                     continue;
                 }
-                Some(Input::Goal(goal)) => (json!({"operator_goal": goal}), None, Vec::new(), true),
+                Some(Input::Goal(goal)) => (json!({"operator_goal": goal}), None, Vec::new(), true, None),
             },
             batch = inbox.receive() => {
                 let mut rows = Vec::new();
@@ -170,20 +174,23 @@ pub async fn follow(
                     let root = rows.first()?.thread_root?;
                     rows.iter().all(|row| row.thread_root == Some(root)).then(|| rows[0].id)
                 });
-                (event, parent, ids, false)
+                let widget_thread = rows.first().and_then(|row| row.widget_thread);
+                (event, parent, ids, false, widget_thread)
             }
         };
         let addressed = trigger
             .get("mention")
             .or_else(|| trigger.get("thread_reply"));
         let _writing = (channel.can_post()
-            && (addressed.is_some() || trigger.get("operator_goal").is_some()))
+            && (widget_thread.is_some()
+                || addressed.is_some()
+                || trigger.get("operator_goal").is_some()))
         .then(|| {
-            typing.start(
+            typing.start(widget_thread.or_else(|| {
                 addressed
                     .and_then(|m| m["thread_root"].as_str())
-                    .and_then(|id| Uuid::parse_str(id).ok()),
-            )
+                    .and_then(|id| Uuid::parse_str(id).ok())
+            }))
         });
         let starting = model.is_none();
         let context = if starting { &recent } else { &updates };
@@ -223,6 +230,7 @@ pub async fn follow(
             .as_array()
             .is_some_and(|rows| rows.iter().any(|r| r["thread_root"].is_string()));
         let reply = match decision.reply_to {
+            _ if widget_thread.is_some() => widget_thread,
             Some(crate::codex::ReplyTarget::Channel) => None,
             Some(crate::codex::ReplyTarget::Message(target))
                 if candidates.contains(&target) || trigger.get("operator_goal").is_some() =>

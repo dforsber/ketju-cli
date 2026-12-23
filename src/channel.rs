@@ -20,6 +20,8 @@ pub struct Arrival {
     pub mentioned: bool,
     #[serde(default)]
     pub thread_root: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub widget_thread: Option<Uuid>,
     #[serde(default)]
     pub thread_reply: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -425,9 +427,14 @@ impl Channel {
             })
             .collect())
     }
-    pub async fn forward(&self, incoming: std::sync::Arc<crate::inbox::Inbox>) -> Result<()> {
+    pub async fn forward(
+        &self,
+        tool: &'static str,
+        target: Uuid,
+        incoming: std::sync::Arc<crate::inbox::Inbox>,
+    ) -> Result<()> {
         loop {
-            let batch = self.next("next_channel_activity", self.id).await?;
+            let batch = self.next(tool, target).await?;
             for row in batch.messages {
                 incoming.push(RoomActivity::Message(row))?;
             }

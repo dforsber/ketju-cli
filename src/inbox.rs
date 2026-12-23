@@ -13,6 +13,7 @@ pub struct Inbox {
 #[derive(Default)]
 struct Queue {
     memory: VecDeque<RoomActivity>,
+    deferred: Option<RoomActivity>,
     spill: VecDeque<Segment>,
     bytes: u64,
 }
@@ -33,7 +34,22 @@ impl Inbox {
             {
                 let mut queue = self.queue.lock().unwrap();
                 while rows.len() < 8 {
-                    let Some(row) = queue.pop()? else { break };
+                    let row = match queue.deferred.take() {
+                        Some(row) => row,
+                        None => match queue.pop()? {
+                            Some(row) => row,
+                            None => break,
+                        },
+                    };
+                    if matches!(&row, RoomActivity::Message(event) if event.widget_thread.is_some())
+                    {
+                        if rows.is_empty() {
+                            rows.push(row);
+                        } else {
+                            queue.deferred = Some(row);
+                        }
+                        break;
+                    }
                     rows.push(row);
                 }
             }
@@ -108,6 +124,7 @@ mod tests {
                 body: "x".repeat(8192),
                 mentioned: false,
                 thread_root: None,
+                widget_thread: None,
                 thread_reply: false,
                 spoken_locale: None,
             }))

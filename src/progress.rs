@@ -49,7 +49,7 @@ pub struct Progress {
     worker: Option<JoinHandle<()>>,
 }
 impl Progress {
-    pub fn new(channel: &Arc<Channel>, enabled: bool, fi: bool) -> Self {
+    pub fn new(channel: &Arc<Channel>, root: Option<uuid::Uuid>, enabled: bool, fi: bool) -> Self {
         let (phase, mut changes) = watch::channel(None::<(u32, &'static str)>);
         let channel = channel.clone();
         let worker = enabled.then(|| {
@@ -64,9 +64,13 @@ impl Progress {
                             && Some(phase) != last
                         {
                             let intro = if fi { "Vaihe" } else { "Step" };
-                            if reply(&channel, &format!("{intro} {step} · {}", label(phase, fi)))
-                                .await
-                                .is_err()
+                            if reply(
+                                &channel,
+                                root,
+                                &format!("{intro} {step} · {}", label(phase, fi)),
+                            )
+                            .await
+                            .is_err()
                             {
                                 return;
                             }

@@ -336,8 +336,9 @@ impl Coding {
                                     format!("This action needs your approval. Review request {id} in the Ketju terminal.")
                                 };
                                 let private = owner.channel.clone();
+                                let root = message.widget_thread.or(message.thread_root);
                                 tokio::spawn(async move {
-                                    if let Err(e) = crate::owner::reply(&private, &notice).await {
+                                    if let Err(e) = crate::owner::reply(&private, root, &notice).await {
                                         eprintln!("[owner DM] approval notice: {e:#}; no retry");
                                     }
                                 });
@@ -388,6 +389,7 @@ async fn tool(
         ..
     } = *owner;
     let args = &call["arguments"];
+    let root = message.widget_thread.or(message.thread_root);
     let result: Result<Value> = async {
         if publication.is_some() {
             ensure!(
@@ -413,11 +415,11 @@ async fn tool(
                 ))?;
                 let ready = channel.tool("upload_owner_image", input).await?;
                 let image: Uuid = serde_json::from_value(ready["image_id"].clone())?;
-                crate::owner::reply_rich(channel, caption, None, Some(image)).await?;
+                crate::owner::reply_rich(channel, root, caption, None, Some(image)).await?;
                 Ok(json!({"status":"accepted"}))
             }
             Some("schedule_owner_messages") => {
-                Ok(json!({"scheduled":schedule.add(serde_json::from_value(args.clone())?)?}))
+                Ok(json!({"scheduled":schedule.add_at(serde_json::from_value(args.clone())?, root)?}))
             }
             Some("read_channel_context") => {
                 crate::codex::ReadScope::Owner {
@@ -445,6 +447,7 @@ async fn tool(
                 }
                 let mut post = args.as_object().cloned().context("invalid artifact")?;
                 let request = Uuid::new_v4().to_string();
+                if let Some(root) = root {post.insert("thread_root".into(), json!(root));}
                 post.insert("request_id".into(), json!(request));
                 let data = channel.tool("send_owner_dm", Value::Object(post)).await?;
                 crate::channel::checked_receipt(&data["receipt"], &request)?;
