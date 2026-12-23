@@ -203,7 +203,7 @@ def check(directory):
             assert "[owner DM] you: older private message" in diagnostic
             assert "read-only conversation; check /status ROOM" in diagnostic
             assert "[owner DM] delivery unconfirmed (HTTP 403, binding_expired, 2026-12-22T19:00:00.000Z, event_id " in diagnostic
-            assert diagnostic.count("received a new message") == 15
+            assert diagnostic.count("received a new message") == 15 + len(payloads)
             assert "[owner DM] public post status delivery: delivery unconfirmed (HTTP 403" in diagnostic
             assert sum(r.get("post", {}).get("body") == "private receipt will fail" for r in history()) == 1
         finally:
