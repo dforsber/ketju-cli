@@ -40,10 +40,11 @@ impl Drop for Peer {
 async fn write(out: &Writer, msg: &Value) -> Result<()> {
     let mut bytes = serde_json::to_vec(msg)?;
     bytes.push(b'\n');
-    out.lock()
-        .await
-        .write_all(&bytes)
-        .await
+    // Cancellation while waiting for the writer is harmless. Once writing
+    // starts, finish this frame even if an optional context read times out.
+    let mut pipe = out.clone().lock_owned().await;
+    tokio::spawn(async move { pipe.write_all(&bytes).await })
+        .await?
         .context("write child request")
 }
 impl Peer {

@@ -216,7 +216,7 @@ dependencies = [
 
 [[package]]
 name = "ketju"
-version = "0.2.21"
+version = "0.2.22"
 dependencies = [
  "anyhow",
  "base64",

@@ -111,8 +111,9 @@ impl Workspace {
             h.finish()
         ))
     }
-    pub fn load(&self, path: &Path) -> Result<Option<(Uuid, bool)>> {
-        let bytes = match fs::read(path) {
+    pub async fn load(&self, path: &Path) -> Result<Option<(Uuid, bool)>> {
+        let source = path.to_owned();
+        let bytes = match tokio::task::spawn_blocking(move || fs::read(source)).await? {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.into()),
@@ -127,17 +128,23 @@ impl Workspace {
             record["post_to_channel"] == true,
         )))
     }
-    pub fn save(&self, path: &Path, thread: Uuid) -> Result<()> {
-        let mut file =
-            tempfile::NamedTempFile::new_in(path.parent().context("missing state directory")?)?;
-        write!(
-            file,
-            "{}",
-            json!({"roots":self.roots,"thread":thread,"post_to_channel":true})
-        )?;
-        file.as_file().sync_all()?;
-        file.persist(path)?;
-        Ok(())
+    pub async fn save(&self, path: &Path, thread: Uuid) -> Result<()> {
+        let roots = self.roots.clone();
+        let path = path.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let mut file =
+                tempfile::NamedTempFile::new_in(path.parent().context("missing state directory")?)?;
+            write!(
+                file,
+                "{}",
+                json!({"roots":roots,"thread":thread,"post_to_channel":true})
+            )?;
+            file.as_file().sync_all()?;
+            file.persist(&path)?;
+            fs::File::open(path.parent().context("missing state directory")?)?.sync_all()?;
+            Ok(())
+        })
+        .await?
     }
     pub fn resolve(&self, id: &str, allowed: bool) -> Result<()> {
         let id: u64 = id.parse().context("use the local approval number")?;

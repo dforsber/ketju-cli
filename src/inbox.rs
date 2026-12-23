@@ -124,6 +124,7 @@ mod tests {
                 sender_kind: "human".into(),
                 body: "x".repeat(8192),
                 mentioned: false,
+                truncated: false,
                 thread_root: None,
                 widget_thread: None,
                 thread_reply: false,
@@ -134,7 +135,9 @@ mod tests {
         // Each reply needs its own parent even when many visitors arrive together.
         for n in 0..8 {
             let one = q.receive(true).await.unwrap();
-            assert!(matches!(one.as_slice(), [RoomActivity::Message(event)] if event.id == Uuid::from_u128(n)));
+            assert!(
+                matches!(one.as_slice(), [RoomActivity::Message(event)] if event.id == Uuid::from_u128(n))
+            );
         }
         for start in (8..400).step_by(8) {
             let batch = q.receive(false).await.unwrap();

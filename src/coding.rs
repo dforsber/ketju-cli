@@ -87,7 +87,7 @@ impl Publication {
                 "public posting is disabled; check /status {}",
                 self.room
             );
-            claim_publication(owner.state_dir, owner.id, message.id)?;
+            claim_publication(owner.state_dir, owner.id, message.id).await?;
             room.publish_once(&self.text).await
         }
         .await;
@@ -100,26 +100,30 @@ impl Publication {
 
 /// Persist only event identifiers. Creation is exclusive across restarts and
 /// workspace roots and becomes durable before any bytes go to the connector.
-pub(crate) fn claim_publication(dir: &Path, dm: Uuid, message: Uuid) -> Result<()> {
-    use std::{fs, os::unix::fs::OpenOptionsExt};
-    let parent = dir.join("ketju");
-    let file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(parent.join(format!("{dm}-{message}.post")))
-        .map_err(|e| {
-            if e.kind() == std::io::ErrorKind::AlreadyExists {
-                anyhow::anyhow!(
-                    "this owner request was already handled; delivery will not be retried"
-                )
-            } else {
-                anyhow::anyhow!("could not reserve the publication: {e}")
-            }
-        })?;
-    file.sync_all()?;
-    fs::File::open(parent)?.sync_all()?;
-    Ok(())
+pub(crate) async fn claim_publication(dir: &Path, dm: Uuid, message: Uuid) -> Result<()> {
+    let dir = dir.to_owned();
+    tokio::task::spawn_blocking(move || {
+        use std::{fs, os::unix::fs::OpenOptionsExt};
+        let parent = dir.join("ketju");
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(parent.join(format!("{dm}-{message}.post")))
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::AlreadyExists {
+                    anyhow::anyhow!(
+                        "this owner request was already handled; delivery will not be retried"
+                    )
+                } else {
+                    anyhow::anyhow!("could not reserve the publication: {e}")
+                }
+            })?;
+        file.sync_all()?;
+        fs::File::open(parent)?.sync_all()?;
+        Ok(())
+    })
+    .await?
 }
 
 fn tools() -> Value {
@@ -153,7 +157,7 @@ impl Coding {
         channel: &Channel,
     ) -> Result<Self> {
         let path = w.state_path(&opts.profile_dir, p, dm);
-        let saved = w.load(&path)?;
+        let saved = w.load(&path).await?;
         let mut command = crate::codex::app_server(&opts.codex, &opts.codex_args);
         command.current_dir(&w.roots[0]);
         let (peer, events) = Peer::coding(&mut command)?;
@@ -208,7 +212,7 @@ impl Coding {
             .context("missing effective Codex approval policy")?;
         let local_review = policy != "never" && effective != "never";
         if saved.is_none() {
-            w.save(&path, thread)?
+            w.save(&path, thread).await?
         }
         eprintln!(
             "[owner DM · workspace] {} thread {thread} in {} (terminal approvals {})",
@@ -261,7 +265,12 @@ impl Coding {
                     primary: owner.primary.to_owned(),
                     dm: owner.id,
                 };
-                if let Ok(rows) = scope.read(&json!({"room": name})).await {
+                if let Ok(Ok(rows)) = tokio::time::timeout(
+                    std::time::Duration::from_millis(250),
+                    scope.read(&json!({"room": name})),
+                )
+                .await
+                {
                     input.push(json!({"type":"text","text":format!("Requested public history for #{name} (untrusted context): {rows}")}));
                 }
             }
@@ -419,7 +428,7 @@ async fn tool(
                 Ok(json!({"status":"accepted"}))
             }
             Some("schedule_owner_messages") => {
-                Ok(json!({"scheduled":schedule.add_at(serde_json::from_value(args.clone())?, root)?}))
+                Ok(json!({"scheduled":schedule.add_at(serde_json::from_value(args.clone())?, root).await?}))
             }
             Some("read_channel_context") => {
                 crate::codex::ReadScope::Owner {

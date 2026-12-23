@@ -19,6 +19,8 @@ pub struct Arrival {
     pub body: String,
     pub mentioned: bool,
     #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
     pub thread_root: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub widget_thread: Option<Uuid>,
@@ -456,7 +458,7 @@ impl Channel {
             .filter(|m| m["deleted"] != true && m["removed"] != true)
             .map(|m| {
                 json!({
-                    "id": m["id"], "sender_id": m["sender_id"], "thread_root": m["thread_root"],
+                    "id": m["id"], "sender_id": m["sender_id"], "thread_root": m["thread_id"].as_str().filter(|s| !s.is_empty()).or_else(||m["thread_root"].as_str()),
                     "body": m["body"].as_str().unwrap_or("").chars().take(4000).collect::<String>()
                 })
             })
@@ -771,6 +773,15 @@ impl Channel {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct NotSubmitted(String);
+impl std::fmt::Display for NotSubmitted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for NotSubmitted {}
+
 pub(crate) fn checked_receipt(receipt: &Value, request: &str) -> Result<()> {
     ensure!(receipt["request_id"] == request, "unmatched send receipt");
     match receipt["status"].as_str() {
@@ -873,6 +884,16 @@ pub(crate) fn checked_receipt(receipt: &Value, request: &str) -> Result<()> {
             )
         })
         .unwrap_or("check the connection and permissions");
+    // Only the matched pre-submission receipt can return this error.
+    // Timeouts, lost replies and ambiguous server responses never qualify.
+    if matches!(
+        reason,
+        "session_unavailable" | "transport_unavailable" | "slow_down"
+    ) && (receipt["http_status"].is_null()
+        || matches!(receipt["http_status"].as_u64(), Some(429 | 503)))
+    {
+        return Err(NotSubmitted(format!("message was not sent ({reason})")).into());
+    }
     if let Some(status) = receipt["http_status"]
         .as_u64()
         .filter(|s| (100..600).contains(s))
@@ -961,5 +982,27 @@ mod public_grant_tests {
             ),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod submission_tests {
+    use super::*;
+    #[test]
+    fn only_a_matching_transient_preflight_can_restore_a_scheduled_post() {
+        let receipt = json!({"status":"not_sent","reason":"session_unavailable","request_id":"r"});
+        let safe = |r: &Value| checked_receipt(r, "r").unwrap_err().is::<NotSubmitted>();
+        assert!(safe(&receipt));
+        for (field, value) in [
+            ("status", json!("unconfirmed")),
+            ("request_id", json!("other")),
+            ("http_status", json!(403)),
+            ("reason", json!("request_timeout")),
+            ("reason", json!("permission_denied")),
+        ] {
+            let mut changed = receipt.clone();
+            changed[field] = value;
+            assert!(!safe(&changed));
+        }
     }
 }

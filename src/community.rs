@@ -13,7 +13,6 @@ pub struct Options {
     pub live_rooms: crate::codex::LiveRooms,
     pub mcp: PathBuf,
     pub profile_dir: PathBuf,
-    pub owner_listener: tokio::sync::Mutex<VecDeque<(Uuid, Uuid)>>,
     pub codex: PathBuf,
     pub codex_args: Vec<std::ffi::OsString>,
     pub initiative: Option<String>,
@@ -37,6 +36,7 @@ pub async fn follow(
     alias: String,
     profile: Profile,
     opts: Arc<Options>,
+    owner: crate::owner::Shared,
     mut commands: mpsc::Receiver<Input>,
     changes: mpsc::Sender<Membership>,
     generation: Uuid,
@@ -49,10 +49,10 @@ pub async fn follow(
             alias.clone(),
             profile.clone(),
             opts.clone(),
+            owner.clone(),
             &mut commands,
             &mut seen,
-            changes.clone(),
-            generation,
+            (changes.clone(), generation),
         )
         .await;
         opts.live_rooms.remove(&alias);
@@ -91,15 +91,20 @@ async fn attached(
     alias: String,
     profile: Profile,
     opts: Arc<Options>,
+    owner: crate::owner::Shared,
     commands: &mut mpsc::Receiver<Input>,
     seen: &mut VecDeque<Uuid>,
-    changes: mpsc::Sender<Membership>,
-    generation: Uuid,
+    (changes, generation): (mpsc::Sender<Membership>, Uuid),
 ) -> Result<()> {
     let channel = Channel::connect(&opts.mcp, &opts.profile_dir, &profile).await?;
     opts.live_rooms.register(&alias, &channel);
-    let schedule =
-        crate::schedule::Schedule::open(&opts.profile_dir, &profile, channel.id, channel.clone())?;
+    let schedule = crate::schedule::Schedule::open(
+        &opts.profile_dir,
+        &profile,
+        channel.id,
+        crate::schedule::Target::Public(channel.clone()),
+    )
+    .await?;
     let inbox = Arc::new(crate::inbox::Inbox::default());
     let incoming = inbox.clone();
     let mut feed = JoinSet::new();
@@ -119,9 +124,9 @@ async fn attached(
             alias.clone(),
         );
         private.spawn(async move {
-            let mut seen = opts.owner_listener.lock().await;
+            let mut worker = owner.lock().await;
             if let Err(e) =
-                crate::owner::follow(reader.clone(), &profile, &opts, &primary, &mut seen).await
+                crate::owner::follow(reader.clone(), &profile, &opts, &primary, &mut worker).await
             {
                 if crate::channel::transient_reader(&e) {
                     return Err(e);
@@ -320,7 +325,7 @@ async fn attached(
         let threaded = decision.schedule.as_ref().is_some_and(|p| p.threaded());
         if !channel.replies_only()
             && let Some(plan) = decision.schedule
-            && let Err(e) = schedule.add_at(plan, reply)
+            && let Err(e) = schedule.add_at(plan, reply).await
         {
             eprintln!("[{alias}] schedule refused: {e:#}");
             continue;

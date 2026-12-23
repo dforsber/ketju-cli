@@ -9,10 +9,13 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tokio::{sync::Notify, task::JoinHandle};
+use tokio::{
+    sync::{Mutex, Notify},
+    task::JoinHandle,
+};
 use uuid::Uuid;
 
 #[derive(Clone, Deserialize, Serialize, Debug)]
@@ -115,6 +118,8 @@ impl Plan {
 struct Series {
     id: Uuid,
     due_ms: u64,
+    #[serde(default)]
+    attempts: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reply_to: Option<Uuid>,
     plan: Plan,
@@ -122,14 +127,14 @@ struct Series {
 #[derive(Clone, Default)]
 struct Queue {
     series: Vec<Series>,
-    // A parent was claimed for its single write. Keep its children's slots
+    // Reserve the claimed message and its children
     // until the receipt resolves, so a concurrent add cannot displace them.
-    dependent_slots: usize,
+    reserved: usize,
 }
 impl Queue {
     fn available(&self) -> usize {
         64usize.saturating_sub(
-            self.dependent_slots
+            self.reserved
                 + self
                     .series
                     .iter()
@@ -140,7 +145,7 @@ impl Queue {
 }
 struct State {
     path: PathBuf,
-    queue: Mutex<Queue>,
+    queue: Arc<Mutex<Queue>>,
     changed: Notify,
 }
 pub struct Schedule {
@@ -159,47 +164,67 @@ fn now() -> u64 {
         .unwrap_or_default()
         .as_millis() as u64
 }
+pub enum Target {
+    Public(Arc<Channel>),
+    Private(owner::Link),
+}
 impl State {
-    fn change<T>(&self, edit: impl FnOnce(&mut Queue) -> Result<T>) -> Result<T> {
-        let mut state = self.queue.lock().unwrap();
-        let mut updated = state.clone();
-        let result = edit(&mut updated)?;
-        let dir = self.path.parent().context("missing queue directory")?;
-        let mut file = tempfile::NamedTempFile::new_in(dir)?;
-        serde_json::to_writer(&mut file, &updated.series)?;
-        file.flush()?;
-        file.as_file().sync_all()?;
-        file.persist(&self.path)?;
-        fs::File::open(dir)?.sync_all()?;
-        *state = updated;
-        Ok(result)
+    async fn change<T: Send + 'static>(
+        &self,
+        edit: impl FnOnce(&mut Queue) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let mut state = self.queue.clone().lock_owned().await;
+        let path = self.path.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut updated = state.clone();
+            let result = edit(&mut updated)?;
+            let dir = path.parent().context("missing queue directory")?;
+            let mut file = tempfile::NamedTempFile::new_in(dir)?;
+            serde_json::to_writer(&mut file, &updated.series)?;
+            file.flush()?;
+            file.as_file().sync_all()?;
+            file.persist(&path)?;
+            fs::File::open(dir)?.sync_all()?;
+            *state = updated;
+            Ok(result)
+        })
+        .await?
     }
 }
 impl Schedule {
-    pub fn open(dir: &Path, p: &Profile, target: Uuid, channel: Arc<Channel>) -> Result<Self> {
+    pub async fn open(
+        dir: &Path,
+        p: &Profile,
+        target: Uuid,
+        mut destination: Target,
+    ) -> Result<Self> {
         let path = dir.join("ketju").join(format!(
             "{}-{}-{}-{}-{target}.schedule",
             p.owner, p.tenant, p.catalog, p.persona
         ));
-        let series: Vec<Series> = match fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
-            Err(e) => return Err(e.into()),
-        };
+        let source = path.clone();
+        let series: Vec<Series> = tokio::task::spawn_blocking(move || -> Result<_> {
+            Ok(match fs::read(source) {
+                Ok(bytes) => serde_json::from_slice(&bytes)?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
+                Err(e) => return Err(e.into()),
+            })
+        })
+        .await??;
         ensure!(
             series.iter().map(|s| s.plan.deliveries()).sum::<usize>() <= 64,
             "invalid persisted queue"
         );
-        let public = target == channel.id;
+        let public = matches!(destination, Target::Public(_));
         for s in &series {
             s.plan.check_destination(public)?
         }
         let state = Arc::new(State {
             path,
-            queue: Mutex::new(Queue {
+            queue: Arc::new(Mutex::new(Queue {
                 series,
-                dependent_slots: 0,
-            }),
+                reserved: 0,
+            })),
             changed: Notify::new(),
         });
         let queue = state.clone();
@@ -208,7 +233,7 @@ impl Schedule {
                 let earliest = queue
                     .queue
                     .lock()
-                    .unwrap()
+                    .await
                     .series
                     .iter()
                     .min_by_key(|s| s.due_ms)
@@ -222,24 +247,34 @@ impl Schedule {
                     tokio::select! { _=tokio::time::sleep(Duration::from_millis(remaining))=>{}, _=queue.changed.notified()=>{} }
                     continue;
                 }
-                let message = queue.change(|state| {
-                    let series = &mut state.series;
-                    let index = series
-                        .iter()
-                        .position(|s| s.id == id)
-                        .context("schedule disappeared")?;
-                    let group = &mut series[index];
-                    let parent = group.reply_to;
-                    let post = group.plan.messages.pop_front().context("schedule empty")?;
-                    if group.plan.messages.is_empty() {
-                        series.remove(index);
-                    } else {
-                        group.due_ms = now() + group.plan.interval_seconds * 1000
-                    }
-                    state.dependent_slots = post.parts().1.len();
-                    Ok((post, parent))
-                });
-                let (post, parent) = match message {
+                let channel = match &mut destination {
+                    Target::Public(ch) => ch.clone(),
+                    Target::Private(link) => match owner::connected(link).await {
+                        Ok(session) => session.channel,
+                        Err(_) => return,
+                    },
+                };
+                let message = queue
+                    .change(move |state| {
+                        let series = &mut state.series;
+                        let index = series
+                            .iter()
+                            .position(|s| s.id == id)
+                            .context("schedule disappeared")?;
+                        let group = &mut series[index];
+                        let original = group.clone();
+                        group.attempts = 0;
+                        let post = group.plan.messages.pop_front().context("schedule empty")?;
+                        if group.plan.messages.is_empty() {
+                            series.remove(index);
+                        } else {
+                            group.due_ms = now() + group.plan.interval_seconds * 1000
+                        }
+                        state.reserved = 1 + post.parts().1.len();
+                        Ok((post, original))
+                    })
+                    .await;
+                let (post, mut original) = match message {
                     Ok(text) => text,
                     Err(e) => {
                         eprintln!("Scheduled delivery paused: {e:#}");
@@ -247,53 +282,82 @@ impl Schedule {
                     }
                 };
                 let (body, replies) = post.parts();
-                if target != channel.id {
-                    if let Err(e) = owner::reply(&channel, parent, body).await {
-                        eprintln!("Scheduled private send {id}: {e:#}; no retry");
+                let result = if public {
+                    channel
+                        .scheduled_post(body, original.reply_to, !replies.is_empty())
+                        .await
+                } else {
+                    owner::reply(&channel, original.reply_to, body)
+                        .await
+                        .map(|_| None)
+                };
+                let root = match result {
+                    Err(e) if e.is::<crate::channel::NotSubmitted>() => {
+                        // This request never entered the write path. Restore the entire
+                        // group atomically so subsequent entries cannot overtake it.
+                        original.attempts = original.attempts.saturating_add(1);
+                        let floor = 1000u64 << original.attempts.min(5);
+                        original.due_ms =
+                            now() + floor + (Uuid::new_v4().as_u128() % u128::from(floor)) as u64;
+                        if let Err(error) = queue
+                            .change(move |state| {
+                                state.reserved = 0;
+                                state.series.retain(|s| s.id != id);
+                                state.series.push(original);
+                                Ok(())
+                            })
+                            .await
+                        {
+                            eprintln!("Could not restore unsent schedule {id}: {error:#}");
+                            return;
+                        }
+                        eprintln!("Scheduled send {id} deferred: {e:#}");
+                        continue;
                     }
-                    continue;
-                }
-                // MCP requires a visible parent before accepting reply_to.
-                // A missing ACK can be reconciled by reading; never replay bytes.
-                let root = match channel
-                    .scheduled_post(body, parent, !replies.is_empty())
-                    .await
-                {
-                    Ok(root) => root,
                     Err(e) => {
-                        queue.queue.lock().unwrap().dependent_slots = 0;
+                        queue.queue.lock().await.reserved = 0;
                         eprintln!("Scheduled send {id}: {e:#}; no retry");
                         continue;
                     }
+                    Ok(root) => root,
                 };
                 if let Some(root) = root
                     && !replies.is_empty()
                 {
+                    let replies = replies.to_vec();
                     // Persist dependent replies before attempting the first one.
                     // A restart can resume only unsent children of this exact parent.
-                    if let Err(e) = queue.change(|state| {
-                        state.dependent_slots = 0;
-                        let series = &mut state.series;
-                        let due_ms = now();
-                        for reply in replies {
-                            series.push(Series {
-                                id: Uuid::new_v4(),
-                                due_ms,
-                                reply_to: Some(root),
-                                plan: Plan {
-                                    delay_seconds: 0,
-                                    interval_seconds: 0,
-                                    messages: VecDeque::from([ScheduledPost::Text(reply.clone())]),
-                                },
-                            });
-                        }
-                        Ok(())
-                    }) {
+                    if let Err(e) = queue
+                        .change(move |state| {
+                            state.reserved = 0;
+                            let series = &mut state.series;
+                            let due_ms = now();
+                            for reply in replies {
+                                series.push(Series {
+                                    id: Uuid::new_v4(),
+                                    due_ms,
+                                    attempts: 0,
+                                    reply_to: Some(root),
+                                    plan: Plan {
+                                        delay_seconds: 0,
+                                        interval_seconds: 0,
+                                        messages: VecDeque::from([ScheduledPost::Text(
+                                            reply.clone(),
+                                        )]),
+                                    },
+                                });
+                            }
+                            Ok(())
+                        })
+                        .await
+                    {
                         eprintln!(
                             "Could not persist thread replies for {id}: {e:#}; delivery paused"
                         );
                         return;
                     }
+                } else {
+                    queue.queue.lock().await.reserved = 0;
                 }
             }
         });
@@ -303,23 +367,26 @@ impl Schedule {
             public,
         })
     }
-    pub fn add_at(&self, plan: Plan, reply_to: Option<Uuid>) -> Result<Uuid> {
+    pub async fn add_at(&self, plan: Plan, reply_to: Option<Uuid>) -> Result<Uuid> {
         plan.check_destination(self.public)?;
         ensure!(!self.worker.is_finished(), "scheduled delivery stopped");
         let id = Uuid::new_v4();
-        self.state.change(|state| {
-            ensure!(
-                plan.deliveries() <= state.available(),
-                "conversation schedule is full"
-            );
-            state.series.push(Series {
-                id,
-                reply_to,
-                due_ms: now() + plan.delay_seconds * 1000,
-                plan,
-            });
-            Ok(())
-        })?;
+        self.state
+            .change(move |state| {
+                ensure!(
+                    plan.deliveries() <= state.available(),
+                    "conversation schedule is full"
+                );
+                state.series.push(Series {
+                    id,
+                    reply_to,
+                    attempts: 0,
+                    due_ms: now() + plan.delay_seconds * 1000,
+                    plan,
+                });
+                Ok(())
+            })
+            .await?;
         self.state.changed.notify_one();
         Ok(id)
     }
@@ -349,7 +416,7 @@ mod tests {
                 "plan":{"delay_seconds":0,"interval_seconds":1,"messages":vec!["new";32]}}))
                 .unwrap(),
             ],
-            dependent_slots: 31,
+            reserved: 31,
         };
         assert_eq!(queue.available(), 1);
     }

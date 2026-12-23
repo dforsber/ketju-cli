@@ -18,7 +18,7 @@ fn command<'a>(input: &'a str, prefixes: &[&str]) -> Option<&'a str> {
     })
 }
 
-pub fn parse(input: &str) -> Option<Request> {
+fn literal(input: &str) -> Option<Request> {
     let line = input.trim();
     if let Some(rest) = line.strip_prefix("/say ") {
         let (room, text) = rest
@@ -66,7 +66,7 @@ pub fn parse(input: &str) -> Option<Request> {
 
 /// Bind publication to a single joined room named by the owner. Never infer a
 /// destination from a link, a private reply, or the model's generated text.
-pub fn named_destination(input: &str, joined: &[String]) -> Option<String> {
+fn named_destination(input: &str, joined: &[String]) -> Option<String> {
     let lowercase = input.trim().to_lowercase();
     let words: Vec<_> = lowercase
         .split_whitespace()
@@ -74,8 +74,6 @@ pub fn named_destination(input: &str, joined: &[String]) -> Option<String> {
         .flat_map(|s| s.split(|c: char| !c.is_alphanumeric() && !matches!(c, '#' | '_' | '-')))
         .filter(|s| !s.is_empty())
         .collect();
-    // A destination only makes the structured action available. Codex must
-    // distinguish an immediate instruction from a question, draft or quotation.
     // Keep obvious private requests out of the publication turn entirely.
     if words.iter().any(|w| matches!(*w, "älä" | "never" | "inte"))
         || words
@@ -205,8 +203,17 @@ pub fn selected_links(body: &str) -> Vec<String> {
         .collect()
 }
 
-/// The model can interpret the brief, but cannot grant itself publication rights.
-pub fn authorized_destination(input: &str, joined: &[String]) -> Option<String> {
+// A room reference is context, never a capability. Both literal and generated
+// posts must pass the same whole-message veto before any tool is invoked.
+pub enum Intent {
+    Literal(Request),
+    Compose(String),
+}
+pub fn authorize(input: &str, joined: &[String]) -> Option<Intent> {
+    // /say is an explicit terminal-style command with a literal payload.
+    if input.trim().starts_with("/say ") {
+        return literal(input).map(Intent::Literal);
+    }
     // A domain's dots and URL fragments are neither sentence boundaries nor destinations.
     let line = input
         .split_whitespace()
@@ -215,6 +222,68 @@ pub fn authorized_destination(input: &str, joined: &[String]) -> Option<String> 
         .join(" ")
         .to_lowercase();
     let line = line.replace("’", "'");
+    if line.contains(['"', '“', '”', '‘', '’', '`', '>'])
+        || line.contains(" '")
+        || line.split(|c: char| !c.is_alphabetic()).any(|w| {
+            matches!(
+                w,
+                "if" | "unless"
+                    | "cancel"
+                    | "wait"
+                    | "hold"
+                    | "stop"
+                    | "never"
+                    | "not"
+                    | "älä"
+                    | "ei"
+                    | "odota"
+                    | "inte"
+                    | "vänta"
+                    | "whether"
+                    | "draft"
+                    | "hypothetically"
+                    | "instead"
+                    | "private"
+                    | "secret"
+                    | "password"
+                    | "token"
+                    | "jos"
+                    | "luonnos"
+                    | "yksityinen"
+                    | "om"
+                    | "utkast"
+            )
+        })
+        || line.contains("n't")
+        || line.contains("do not")
+        || line.contains("don’t")
+        || line.contains("after you")
+        || line.contains("when i")
+        || line.contains("only after")
+        || line.contains("before sending")
+        || line.contains("later")
+        || line.contains("after approval")
+    {
+        return None;
+    }
+    if line.contains('?')
+        || line.contains("but ")
+        || line.contains("as a ")
+        || line.contains("rather than")
+        || line.contains("without posting")
+    {
+        return None;
+    }
+    if let Some(post) = literal(input) {
+        if post.text.is_empty() || named_destination(&line, joined)? != post.room {
+            return None;
+        }
+        return Some(Intent::Literal(post));
+    }
+    authorized_destination(&line, joined).map(Intent::Compose)
+}
+
+fn authorized_destination(line: &str, joined: &[String]) -> Option<String> {
     let clause = line.split(['.', '!', '?', '\n']).next()?.trim();
     let direct = command(
         clause,
@@ -251,43 +320,6 @@ pub fn authorized_destination(input: &str, joined: &[String]) -> Option<String> 
             "lägg upp",
         ],
     )?;
-    if line.contains(['"', '“', '”', '‘', '’', '`', '>'])
-        || line.contains(" '")
-        || line.split(|c: char| !c.is_alphabetic()).any(|w| {
-            matches!(
-                w,
-                "if" | "unless"
-                    | "whether"
-                    | "draft"
-                    | "hypothetically"
-                    | "instead"
-                    | "private"
-                    | "secret"
-                    | "password"
-                    | "token"
-                    | "jos"
-                    | "luonnos"
-                    | "yksityinen"
-                    | "om"
-                    | "utkast"
-            )
-        })
-        || line.contains("not yet")
-        || line.contains("only after")
-        || line.contains("before sending")
-        || line.contains("later")
-        || line.contains("after approval")
-    {
-        return None;
-    }
-    if line.contains('?')
-        || line.contains("but ")
-        || line.contains("as a ")
-        || line.contains("rather than")
-        || line.contains("without posting")
-    {
-        return None;
-    }
     let room = named_destination(clause, joined)?;
     let tokens: Vec<_> = clause
         .split_whitespace()
@@ -333,7 +365,7 @@ pub fn authorized_destination(input: &str, joined: &[String]) -> Option<String> 
     if !directed {
         return None;
     }
-    (named_destination(&line, joined)? == room).then_some(room)
+    (named_destination(line, joined)? == room).then_some(room)
 }
 
 // A generated public post can share ordinary links. Signed object URLs carry
@@ -465,12 +497,22 @@ mod tests {
             "Dela bilden i kanalen agents",
         ] {
             assert_eq!(
-                authorized_destination(input, &joined).as_deref(),
+                match authorize(input, &joined) {
+                    Some(Intent::Compose(room)) => Some(room),
+                    _ => None,
+                }
+                .as_deref(),
                 Some("agents"),
                 "{input}"
             );
         }
         for input in [
+            "Post to #agents: Hi. But don't send yet.",
+            "Publish to #agents: draft only",
+            "Post to #agents: something for #work",
+            "Post in #agents: Is it OK?",
+            "Kirjoita kanavalle #agents: odota vielä",
+            "Post to #agents: hello. Please wait.",
             "Can I post to #agents?",
             "Post a note in #agents?",
             "Draft a post in #agents",
@@ -488,7 +530,7 @@ mod tests {
             "Post to #agents. But don't send yet.",
             "Explain how to post in #agents",
         ] {
-            assert!(authorized_destination(input, &joined).is_none(), "{input}");
+            assert!(authorize(input, &joined).is_none(), "{input}");
         }
     }
 
@@ -500,7 +542,7 @@ mod tests {
             "Kirjoita kanavalle #agents: Hello!",
         ] {
             assert_eq!(
-                parse(input),
+                literal(input),
                 Some(Request {
                     room: "agents".into(),
                     text: "Hello!".into()
@@ -556,7 +598,7 @@ mod tests {
             "Post a greeting. I need advice in #agents",
             "/say agents private",
         ] {
-            assert!(parse(input).is_none(), "{input}");
+            assert!(literal(input).is_none(), "{input}");
         }
     }
 }

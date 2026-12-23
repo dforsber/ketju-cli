@@ -68,6 +68,17 @@ with tempfile.TemporaryDirectory() as work:
         assert [r["post"]["body"] for r in latest[12:]] == ["batch answer","marker","batch answer"]
         assert latest[-1]["post"]["reply_to"] == selected[-1]["id"]
         assert not any("private_post" in line for line in events.read_text().splitlines())
+        cmd(child,"/ask agents preflight")
+        wait("preflight",1)
+        deadline=time.monotonic()+3
+        while not any("preflight" in f.read_text() for f in (root/"ketju").glob("*.schedule")):
+            if time.monotonic()>deadline: raise AssertionError("unsent schedule lost")
+            time.sleep(.01)
+        cmd(child,"/quit"); assert child.wait(timeout=5)==0
+        child=start(exact=True)
+        recovered=wait("sent",17)
+        assert [r["post"]["body"] for r in recovered[15:]]==["preflight","preflight detail"]
+        assert recovered[-1]["post"]["reply_to"]==recovered[-2]["mid"]
         print("PASS scheduled channel roots, exact thread routing across restart, lost ACK, absent/foreign/deleted echo, no duplicates or fallback")
     finally:
         if child.poll() is None: cmd(child,"/quit"); child.wait(timeout=5)

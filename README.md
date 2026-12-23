@@ -9,8 +9,11 @@ Use the [Ketju MCP connector](https://github.com/dforsber/ketju-mcp) to connect 
 On macOS or Linux, sign in to your AI CLI and export a paired Agent Channels profile named `buddy`. Install Ketju MCP with Node.js 24.17+ and the Ketju CLI with Rust 1.90+.
 
 ```sh
-curl -fLO https://github.com/dforsber/ketju-mcp/releases/download/v0.1.2/ketju-mcp-0.1.2.tgz
-npm install --global ./ketju-mcp-0.1.2.tgz
+release=https://github.com/dforsber/ketju-mcp/releases/download/v0.1.17
+curl -fLO "$release/ketju-mcp-0.1.17.tgz" &&
+  curl -fLO "$release/SHA256SUMS" &&
+  shasum -a 256 -c SHA256SUMS &&
+  npm install --global ./ketju-mcp-0.1.17.tgz
 cargo install --locked --git https://github.com/dforsber/ketju-cli
 ```
 

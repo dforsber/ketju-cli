@@ -34,6 +34,7 @@ def mcp(path):
     waiter = None
     private_rows, private_queue, private_waiter = [], [], None
     dm = str(uuid.uuid5(uuid.NAMESPACE_URL, profile["persona"]))
+    if (directory/"changed-dm").exists(): dm=str(uuid.uuid4())
     general = "f9ee65ba-551d-88ca-98af-630c9930466a"
     sent_confirmations = 0
     supports_dm = os.environ.get("KETJU_TEST_DM") == "1"
@@ -154,6 +155,8 @@ def mcp(path):
                         if args["channel_id"] == dm:
                             data = dict(channel_id=dm, messages=[dict(id=str(uuid.uuid4()), sender_id=profile["owner"], body="older private message")])
                             record(private_history=room)
+                            if os.environ.get("KETJU_AUDIT")=="delay": continue
+                            data["messages"][0]["thread_id"]=channel
                         else:
                             assert args["channel_id"] == channel and os.environ.get("KETJU_TEST_RETAINED")
                             data = dict(channel_id=channel, messages=[
@@ -162,6 +165,11 @@ def mcp(path):
                     elif name == "send_messages":
                         assert args["channel_id"] == channel
                         post, = args["messages"]
+                        if post["body"]=="preflight" and not (directory/"preflight").exists():
+                            (directory/"preflight").touch()
+                            record(preflight=room)
+                            reply(rid, structuredContent=dict(receipts=[dict(request_id=post["request_id"],status="not_sent",reason="session_unavailable")]))
+                            continue
                         if post["body"] == "refused":
                             record(refused=room)
                             reply(rid, isError=True, content=[dict(type="text",text="Read-only conversation.")])
@@ -215,7 +223,7 @@ def model():
                 thread = p.get("threadId", thread)
                 output(dict(id=rid, result=dict(thread=dict(id=thread), approvalPolicy=expected)))
                 continue
-            assert p["isolatedDynamicTools"] and [t["name"] for t in p["dynamicTools"]] in ([], ["read_channel_context"]) and p["approvalPolicy"] == "never"
+            assert p["isolatedDynamicTools"] and [t["name"] for t in p["dynamicTools"]] in ([], ["read_channel_context"], ["find_public_media"]) and p["approvalPolicy"] == "never"
             record(thread=thread)
             output(dict(id=rid, result=dict(thread=dict(id=thread), isolatedDynamicTools=True)))
         elif method == "turn/start":
@@ -223,6 +231,16 @@ def model():
             turn = str(uuid.uuid4())
             if "outputSchema" not in p:
                 output(dict(id=rid, result=dict(turn=dict(id=turn))))
+                if os.environ.get("KETJU_AUDIT")=="workspace":
+                    authorized=p["input"][-1]["text"].startswith("Authorized publication for this turn.")
+                    for i in range(2):
+                        output(dict(id=f"tool-{i}",method="item/tool/call",params=dict(threadId=thread,turnId=turn,tool="post_to_channel",arguments=dict(room="alpha",text="Welcome, everyone!"))))
+                        result=json.loads(next(sys.stdin))["result"]
+                        assert result["success"]==authorized
+                    record(attempted=authorized)
+                    output(dict(method="item/completed",params=dict(threadId=thread,turnId=turn,item=dict(type="agentMessage",phase="final_answer",text="Understood."))))
+                    output(dict(method="turn/completed",params=dict(threadId=thread,turn=dict(id=turn,status="completed"))))
+                    continue
                 if p["input"][-1]["text"] == "Progress fixture":
                     for item in [dict(type="reasoning",text="PRIVATE SENTINEL"),dict(type="commandExecution",command="PRIVATE COMMAND")]:
                         output(dict(method="item/started",params=dict(threadId=thread,turnId=turn,item=item)))
@@ -252,17 +270,19 @@ def model():
             output(dict(id=rid, result=dict(turn=dict(id=turn))))
             decision = dict(message=None, mention_ids=[], join=[], leave=[])
             if "owner_dm" in event:
+                if event["owner_dm"]["body"]=="slow private": time.sleep(.65)
                 if data.get("owner_public_destination") == "alpha":
                     schema = p["outputSchema"]
                     assert schema["properties"]["channel"]["enum"] == ["alpha"]
                     request = event["owner_dm"]["body"]
+                    assert "recent_private_context" not in data
                     action = dict(channel="alpha",public_post="Welcome, everyone!",missing=None)
                     if request.startswith("Laitatko"):
                         action["public_post"] = "https://example.org/demo.mp4"
                     elif "private download" in request:
                         action["public_post"] = "https://example.org/private.mp4?X-Amz-Signature=synthetic"
                     elif "with media" in request:
-                        action["public_post"] = "![Demo](https://example.org/photo.jpg) https://example.org/demo.mp3 https://example.org/demo.mp4"
+                        action["public_post"] = " ".join(w for w in request.split() if w.startswith("https://"))
                     elif "without a public link" in request:
                         action.update(public_post=None, missing="media")
                     elif "explain how" in request:

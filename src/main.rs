@@ -88,12 +88,16 @@ struct Community {
     configured: BTreeMap<String, Profile>,
     active: HashMap<String, Joined>,
     opts: Arc<Options>,
+    owner: owner::Shared,
     changes: mpsc::Sender<Membership>,
     tasks: JoinSet<(String, Uuid, Result<()>)>,
     dir: PathBuf,
 }
 impl Community {
-    fn update_rooms(&self) {
+    fn update_rooms(&mut self) {
+        if self.active.is_empty() {
+            self.owner = Default::default();
+        }
         *self.opts.joined.lock().expect("room state") = self.active.keys().cloned().collect();
     }
 
@@ -111,9 +115,11 @@ impl Community {
         let (commands, rx) = mpsc::channel(16);
         let name = room.to_owned();
         let opts = self.opts.clone();
+        let owner = self.owner.clone();
         let changes = self.changes.clone();
         let abort = self.tasks.spawn(async move {
-            let result = community::follow(name.clone(), p, opts, rx, changes, generation).await;
+            let result =
+                community::follow(name.clone(), p, opts, owner, rx, changes, generation).await;
             (name, generation, result)
         });
         self.active.insert(
@@ -296,7 +302,6 @@ async fn main() -> Result<()> {
         rooms: names.clone(),
         workspace: workspace::Workspace::new(workspaces)?,
         joined: Default::default(),
-        owner_listener: Default::default(),
         live_rooms: Default::default(),
         profile_dir: dir.clone(),
         quiet_progress,
@@ -317,6 +322,7 @@ async fn main() -> Result<()> {
     let mut app = Community {
         configured,
         active: HashMap::new(),
+        owner: Default::default(),
         dir,
         opts,
         changes,

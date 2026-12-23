@@ -34,3 +34,16 @@ fn scheduled_threads_over_stdio() {
             .success()
     );
 }
+
+#[test]
+fn private_recovery_over_stdio() {
+    let suite = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/reliability.py");
+    assert!(
+        Command::new("python3")
+            .arg(suite)
+            .arg(env!("CARGO_BIN_EXE_ketju"))
+            .status()
+            .unwrap()
+            .success()
+    );
+}

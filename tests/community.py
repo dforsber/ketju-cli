@@ -135,7 +135,7 @@ def check(directory):
             push(leader, "Post to #alpha: Public hello!", private=True)
             assert wait("sent", "alpha", before+1)["post"]["body"] == "Public hello!"
             assert wait("private_post", leader, 3)["private_text"] == "Posted in #alpha."
-            push(leader, "Could you post a welcome message in #alpha?", private=True)
+            push(leader, "Post a welcome message in #alpha.", private=True)
             assert wait("sent", "alpha", before+2)["post"]["body"] == "Welcome, everyone!"
             assert wait("private_post", leader, 4)["private_text"] == "Posted in #alpha."
             push(leader, "/say #general do not send", private=True)
@@ -146,10 +146,10 @@ def check(directory):
             assert wait("sent","alpha",before+3)["post"]["body"] == "uncertain"
             assert "couldn't confirm" in wait("private_post", leader, 7)["private_text"]
             # Force a private 403 after a successful public write. Neither side is replayed.
-            push(leader, "Post to #alpha: private receipt will fail", private=True)
-            assert wait("sent", "alpha", before+4)["post"]["body"] == "private receipt will fail"
+            push(leader, "Post to #alpha: receipt will fail", private=True)
+            assert wait("sent", "alpha", before+4)["post"]["body"] == "receipt will fail"
             assert wait("private_post", leader, 8)["private_text"] == "Posted in #alpha."
-            push(leader, "Laitatko nämä mediat myös alpha kanavalle", private=True)
+            push(leader, "Laitatko videon https://example.org/demo.mp4 myös alpha kanavalle", private=True)
             shared = wait("sent", "alpha", before+5)["post"]
             assert shared["body"] == "https://example.org/demo.mp4" and "reply_to" not in shared
             assert wait("private_post", leader, 9)["private_text"] == "Viesti lähetetty kanavalle #alpha."
@@ -157,12 +157,12 @@ def check(directory):
             push("alpha", "@buddy publish outside this thread", True, thread_root=first, thread_reply=True)
             root_post = wait("sent", "alpha", before+6)["post"]
             assert root_post["body"] == "Standalone announcement" and "reply_to" not in root_post
-            push(leader, "Share this private download in #alpha", private=True)
+            push(leader, "Share https://example.org/file?X-Amz-Signature=synthetic in #alpha", private=True)
             assert "public link" in wait("private_post", leader, 10)["private_text"]
             assert not any("X-Amz-Signature=" in r.get("post",{}).get("body","") for r in history())
-            push(leader, "Publish to alpha a message with media", private=True)
+            push(leader, "Publish to alpha a message with media https://example.org/demo.jpg https://example.org/demo.mp3 https://example.org/demo.mp4", private=True)
             media = wait("sent", "alpha", before+7)["post"]
-            assert "reply_to" not in media and all(ext in media["body"] for ext in (".jpg)",".mp3",".mp4"))
+            assert "reply_to" not in media and all(ext in media["body"] for ext in (".jpg",".mp3",".mp4"))
             assert wait("private_post", leader, 11)["private_text"] == "Posted in #alpha."
             for n, (request, expected) in enumerate([
                 ("Share media without a public link in the alpha channel", "Which image"),
@@ -180,7 +180,7 @@ def check(directory):
             assert any(row["body"]=="older private message" for row in private_turns[0]["prompt"]["recent_private_context"])
             assert private_turns[0]["turn"] not in {r["turn"] for r in turns}
             assert all("private question" not in str(r) for r in history()
-                       if "sent" in r or ("prompt" in r and r["prompt"]["room"] != "owner_dm"))
+                       if "sent" in r or ("prompt" in r and r["prompt"].get("room") != "owner_dm"))
             assert not any("other actor" in str(r["prompt"]) for r in private_turns)
             widget = str(uuid.uuid4())
             count = sum(r.get("private_post") == leader for r in history())
@@ -228,7 +228,7 @@ def check(directory):
             assert "[owner DM] delivery unconfirmed (HTTP 403, binding_expired, 2026-12-22T19:00:00.000Z, event_id " in diagnostic
             assert diagnostic.count("received a new message") == 16 + len(payloads)
             assert "[owner DM] public post status delivery: delivery unconfirmed (HTTP 403" in diagnostic
-            assert sum(r.get("post", {}).get("body") == "private receipt will fail" for r in history()) == 1
+            assert sum(r.get("post", {}).get("body") == "receipt will fail" for r in history()) == 1
         finally:
             if proc.poll() is None:
                 proc.kill()

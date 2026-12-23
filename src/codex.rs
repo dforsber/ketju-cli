@@ -288,11 +288,8 @@ impl Codex {
         room: &str,
     ) -> Result<crate::owner_post::Proposal> {
         ensure!(
-            matches!(
-                self.scope,
-                ReadScope::Owner { .. } | ReadScope::PublicDraft { .. }
-            ),
-            "private owner turn required"
+            matches!(self.scope, ReadScope::PublicDraft { .. }),
+            "an isolated public draft session is required"
         );
         let media_draft = matches!(self.scope, ReadScope::PublicDraft { media: true });
         if media_draft {
@@ -346,7 +343,7 @@ impl Codex {
         ) {
             json!([
                 {"type":"text","text":serde_json::to_string(&input)?},
-                {"type":"text","text":format!("New authenticated owner DM. Joined public destination is #{channel}. The local host executes your post_channel_message action on that channel. If asked to publish now, fill public_post with the finished message, including the requested links, and set missing to null. A request for a message with media lets you choose: choose suitable known public links, including every requested media type. Ask for a link only when necessary to identify specific requested media or when no usable public media is known. Leave both null only for a private discussion. The owner's current words follow.\n{request}")}
+                {"type":"text","text":format!("New authenticated owner DM. Joined public destination is #{channel}. Ketju validates the finished draft before posting to this channel. If asked to publish now, fill public_post with the finished message, including the requested links, and set missing to null. A request for a message with media lets you choose: choose suitable known public links, including every requested media type. Ask for a link only when necessary to identify specific requested media or when no usable public media is known. Leave both null only for a private discussion. The owner's current words follow.\n{request}")}
             ])
         } else {
             json!([{"type":"text","text":serde_json::to_string(&input)?}])

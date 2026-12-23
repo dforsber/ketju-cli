@@ -66,14 +66,48 @@ pub async fn show_inbox(channel: &Channel, profile: &Profile) -> Result<()> {
     Ok(())
 }
 
+// One authenticated conversation owns the queue and model across reader generations.
+// Dropping the last room closes this worker, including any parked private replies.
+pub type Shared = Arc<tokio::sync::Mutex<Option<Worker>>>;
+pub struct Worker {
+    dm: Uuid,
+    inbox: Arc<crate::inbox::Inbox>,
+    link: tokio::sync::watch::Sender<Option<Session>>,
+    task: tokio::task::JoinHandle<Result<()>>,
+    _lock: std::fs::File,
+}
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+#[derive(Clone)]
+pub struct Session {
+    pub channel: Arc<Channel>,
+    primary: String,
+    retained_history: bool,
+    typing: Arc<crate::typing::Typing>,
+}
+pub type Link = tokio::sync::watch::Receiver<Option<Session>>;
+pub async fn connected(link: &mut Link) -> Result<Session> {
+    link.wait_for(Option::is_some)
+        .await?
+        .clone()
+        .context("private listener closed")
+}
+
 pub async fn follow(
     channel: Arc<Channel>,
     profile: &Profile,
-    opts: &Options,
+    opts: &Arc<Options>,
     primary: &str,
-    seen: &mut VecDeque<(Uuid, Uuid)>,
+    state: &mut Option<Worker>,
 ) -> Result<()> {
-    let _lock = owner_lock(&opts.profile_dir, profile)?;
+    let mut lock = if state.is_none() {
+        Some(owner_lock(&opts.profile_dir, profile)?)
+    } else {
+        None
+    };
     let binding = channel.tool("open_owner_activity", json!({})).await?;
     let dm: Uuid = serde_json::from_value(binding["channel_id"].clone())?;
     ensure!(
@@ -83,46 +117,83 @@ pub async fn follow(
             && binding["owner_id"] == profile.owner.to_string(),
         "unexpected owner DM binding"
     );
-    struct Listener<'a>(&'a std::sync::atomic::AtomicBool);
+    if state
+        .as_ref()
+        .is_some_and(|w| w.dm != dm || w.task.is_finished())
+    {
+        *state = None;
+        lock = Some(owner_lock(&opts.profile_dir, profile)?);
+    }
+    if binding["can_reply"] != true {
+        *state = None;
+        anyhow::bail!("private conversation is read only")
+    }
+    let session = Session {
+        primary: primary.to_owned(),
+        retained_history: binding["retained_history"].as_bool().unwrap_or(true),
+        typing: Arc::new(crate::typing::Typing::new(&channel, dm)),
+        channel: channel.clone(),
+    };
+    if let Some(worker) = state.as_ref() {
+        worker.link.send_replace(Some(session));
+    } else {
+        let (link, rx) = tokio::sync::watch::channel(Some(session));
+        let inbox = Arc::new(crate::inbox::Inbox::default());
+        let task = tokio::spawn(serve(profile.clone(), opts.clone(), dm, inbox.clone(), rx));
+        *state = Some(Worker {
+            dm,
+            inbox,
+            link,
+            task,
+            _lock: lock.context("missing listener lock")?,
+        });
+    }
+    let worker = state.as_mut().unwrap();
+    struct Listener<'a>(&'a Channel, &'a tokio::sync::watch::Sender<Option<Session>>);
     impl Drop for Listener<'_> {
         fn drop(&mut self) {
-            self.0.store(false, std::sync::atomic::Ordering::Relaxed);
+            self.0
+                .owner_listening
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+            self.1.send_replace(None);
         }
     }
-    let can_reply = binding["can_reply"] == true;
-    // Older connectors omit the capability. Preserve their existing history path.
-    let retained_history = binding["retained_history"].as_bool().unwrap_or(true);
-    eprintln!(
-        "[owner DM] listening as @{} ({})",
-        profile.handle,
-        if can_reply {
-            "private replies enabled"
-        } else {
-            "read only"
-        }
-    );
-    let schedule =
-        crate::schedule::Schedule::open(&opts.profile_dir, profile, dm, channel.clone())?;
-    let typing = crate::typing::Typing::new(&channel, dm);
-    let mut model = None;
-    let mut coding = None;
-    let mut publications = tokio::task::JoinSet::new();
-    // Drain the connector independently of the model, with the same bounded
-    // spill queue used for busy public rooms.
-    let inbox = Arc::new(crate::inbox::Inbox::default());
-    let mut feed = tokio::task::JoinSet::new();
-    let reader = channel.clone();
-    let buffered = inbox.clone();
-    feed.spawn(async move { reader.forward("next_owner_activity", dm, buffered).await });
-    let _listening = Listener(&channel.owner_listening);
+    let _listening = Listener(&channel, &worker.link);
     channel
         .owner_listening
         .store(true, std::sync::atomic::Ordering::Relaxed);
+    eprintln!(
+        "[owner DM] listening as @{} (private replies enabled)",
+        profile.handle
+    );
+    tokio::select! {
+        result=channel.forward("next_owner_activity",dm,worker.inbox.clone())=>result,
+        result=&mut worker.task=>result?,
+    }
+}
+
+async fn serve(
+    profile: Profile,
+    opts: Arc<Options>,
+    dm: Uuid,
+    inbox: Arc<crate::inbox::Inbox>,
+    mut link: Link,
+) -> Result<()> {
+    let opts = &*opts;
+    let profile = &profile;
+    let schedule = crate::schedule::Schedule::open(
+        &opts.profile_dir,
+        profile,
+        dm,
+        crate::schedule::Target::Private(link.clone()),
+    )
+    .await?;
+    let mut model = None;
+    let mut coding = None;
+    let mut publications = tokio::task::JoinSet::new();
+    let mut seen = VecDeque::new();
     loop {
-        let batch = tokio::select! {
-            result = feed.join_next() => return result.context("owner reader ended")??,
-            batch = inbox.receive(false) => batch?,
-        };
+        let batch = inbox.receive(false).await?;
         for item in batch {
             let crate::channel::RoomActivity::Message(message) = item else {
                 continue;
@@ -135,16 +206,35 @@ pub async fn follow(
             }
             seen.push_back((dm, message.id));
             eprintln!("[owner DM] received a new message");
-            if !can_reply {
+            let Session {
+                channel,
+                typing,
+                primary,
+                retained_history,
+            } = connected(&mut link).await?;
+            let primary = primary.as_str();
+            let root = message.widget_thread.or(message.thread_root);
+            if message.truncated {
+                if let Err(e) = reply(
+                    &channel,
+                    root,
+                    "The message was shortened. Please send a shorter request.",
+                )
+                .await
+                {
+                    eprintln!("[owner DM] truncation notice: {e:#}");
+                }
                 continue;
             }
-            let root = message.widget_thread.or(message.thread_root);
-            if message.widget_thread.is_none()
-                && let Some(post) = crate::owner_post::parse(&message.body)
-            {
-                if opts.workspace.is_some()
-                    && let Err(e) =
-                        crate::coding::claim_publication(&opts.profile_dir, dm, message.id)
+            use crate::owner_post::Intent;
+            let intent = if message.widget_thread.is_none() {
+                crate::owner_post::authorize(&message.body, &opts.live_rooms.names())
+            } else {
+                None
+            };
+            if let Some(Intent::Literal(post)) = intent {
+                if let Err(e) =
+                    crate::coding::claim_publication(&opts.profile_dir, dm, message.id).await
                 {
                     if let Err(error) = reply(
                         &channel,
@@ -167,13 +257,9 @@ pub async fn follow(
                 .await;
                 continue;
             }
-            let joined = opts.live_rooms.names();
-            let destination = if message.widget_thread.is_some() {
-                None
-            } else if opts.workspace.is_some() {
-                crate::owner_post::authorized_destination(&message.body, &joined)
-            } else {
-                crate::owner_post::named_destination(&message.body, &joined)
+            let destination = match intent {
+                Some(Intent::Compose(room)) => Some(room),
+                _ => None,
             };
             let _writing = typing.start(root);
             let progress = crate::progress::Progress::new(
@@ -186,46 +272,35 @@ pub async fn follow(
                 progress.record("draft");
             }
             let mut context = Vec::new();
-            if !(opts.workspace.is_some() && destination.is_some())
-                && model.is_none()
-                && (coding.is_none() || destination.is_some())
-            {
-                // Latest-first retained pages do not require the triggering live event
-                // to have reached cold storage. Only the live feed starts work.
-                let past = if retained_history {
-                    Some(channel.retained(dm, None).await.map(|page| page.0))
-                } else {
-                    None
-                };
-                let live = channel.context(dm, 0).await;
-                let mut ids = std::collections::HashSet::new();
-                for rows in past.into_iter().chain(std::iter::once(live)) {
-                    match rows {
-                        Ok(rows) => {
-                            for row in participants_only(rows, profile) {
-                                if row["id"] == message.id.to_string() {
-                                    break;
-                                }
-                                if let Some(id) = row["id"].as_str()
-                                    && ids.insert(id.to_owned())
-                                {
-                                    context.push(row)
-                                }
-                            }
+            if model.is_none() && coding.is_none() && destination.is_none() {
+                // Both sources are optional. A blocked history service must not
+                // hold a live owner request until the 60-second RPC deadline.
+                let budget = std::time::Duration::from_millis(250);
+                let (past, live) = tokio::join!(
+                    tokio::time::timeout(budget, async {
+                        if retained_history {
+                            channel.retained(dm, None).await.map(|p| p.0)
+                        } else {
+                            Ok(Vec::new())
                         }
-                        Err(e) => eprintln!("[owner DM] history source unavailable: {e:#}"),
+                    }),
+                    tokio::time::timeout(budget, channel.context(dm, 0))
+                );
+                let mut ids = std::collections::HashSet::new();
+                for rows in [past, live].into_iter().flatten().flatten() {
+                    for row in participants_only(rows, profile) {
+                        if row["id"] == message.id.to_string() {
+                            break;
+                        }
+                        if let Some(id) = row["id"].as_str()
+                            && ids.insert(id.to_owned())
+                        {
+                            context.push(row);
+                        }
                     }
                 }
-            } else if opts.workspace.is_none() && destination.is_some() {
-                // Use the current private context for an explicit chat-mode request.
-                if let Ok(rows) = channel.context(dm, 0).await {
-                    context = participants_only(rows, profile)
-                        .into_iter()
-                        .filter(|row| row["id"] != message.id.to_string())
-                        .collect();
-                }
             }
-            if model.is_none() && opts.workspace.is_none() {
+            if model.is_none() && opts.workspace.is_none() && destination.is_none() {
                 match Codex::start(
                     &opts.codex,
                     &opts.codex_args,
@@ -263,14 +338,21 @@ pub async fn follow(
                     continue;
                 }
                 let bound = opts.live_rooms.get(&room);
-                let action = if opts.workspace.is_some() {
+                let action = {
                     // A fresh public writer has no private transcript, workspace, persona
                     // instructions or history tools. Its draft is the only publishable body.
                     let mut brief = json!({"owner_public_destination":room,"event":{"owner_dm":{"body":message.body}}});
                     if crate::owner_post::refers_to_media(&message.body)
                         && crate::public_media::links(&message.body).next().is_none()
                     {
-                        let rows = channel.context(dm, 0).await.unwrap_or_default();
+                        let rows = tokio::time::timeout(
+                            std::time::Duration::from_millis(250),
+                            channel.context(dm, 0),
+                        )
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .unwrap_or_default();
                         let rows = participants_only(rows, profile);
                         let current = rows
                             .iter()
@@ -312,14 +394,6 @@ pub async fn follow(
                         Ok(mut writer) => writer.publication(brief, &room).await,
                         Err(e) => Err(e),
                     }
-                } else {
-                    let mut prompt = input();
-                    prompt["owner_public_destination"] = json!(room);
-                    model
-                        .as_mut()
-                        .expect("private thread started")
-                        .publication(prompt, &room)
-                        .await
                 };
                 match action {
                     Ok(proposal) => {
@@ -346,6 +420,16 @@ pub async fn follow(
                                     }
                                 }
                             } else {
+                                if let Err(e) = crate::coding::claim_publication(
+                                    &opts.profile_dir,
+                                    dm,
+                                    message.id,
+                                )
+                                .await
+                                {
+                                    eprintln!("[owner DM] no new publication: {e:#}");
+                                    continue;
+                                }
                                 dispatch(
                                     crate::owner_post::Request { room, text },
                                     &mut publications,
@@ -356,6 +440,22 @@ pub async fn follow(
                                 .await;
                                 continue;
                             }
+                        }
+                        if publication.is_none() && proposal.missing.is_none() {
+                            if let Err(error) = reply(
+                                &channel,
+                                root,
+                                if finnish(&message) {
+                                    "En julkaissut viestiä."
+                                } else {
+                                    "No channel message was published."
+                                },
+                            )
+                            .await
+                            {
+                                eprintln!("[owner DM] {error:#}");
+                            }
+                            continue;
                         }
                         if let Some(missing) = proposal.missing {
                             if let Err(e) =
@@ -412,6 +512,7 @@ pub async fn follow(
                         publication.as_mut(),
                     )
                     .await;
+                let channel = connected(&mut link).await?.channel;
                 if let Some(post) = publication {
                     if let Err(e) = result {
                         eprintln!("[owner DM] workspace publication: {e:#}; turn not replayed");
@@ -448,8 +549,9 @@ pub async fn follow(
                     continue;
                 }
             };
+            let channel = connected(&mut link).await?.channel;
             if let Some(plan) = decision.schedule
-                && let Err(e) = schedule.add_at(plan, root)
+                && let Err(e) = schedule.add_at(plan, root).await
             {
                 eprintln!("[owner DM] schedule refused: {e:#}");
                 let notice = match message.spoken_locale.as_deref() {
