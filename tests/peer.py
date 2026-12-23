@@ -94,10 +94,10 @@ def mcp(path):
                         record(dm_open=room)
                     elif name == "set_typing":
                         assert args["channel_id"] in [channel, dm] and set(args) <= {"channel_id", "active", "thread_root"}
-                        record(typing=room, target=args["channel_id"], writing=args["active"], dm=args["channel_id"] == dm)
+                        record(typing=room, target=args["channel_id"], writing=args["active"], thread_root=args.get("thread_root"), dm=args["channel_id"] == dm)
                         data = dict(accepted=True)
                     elif name == "send_owner_dm":
-                        record(private_post=room, private_text=args["body"], at=time.time())
+                        record(private_post=room, private_text=args["body"], thread_root=args.get("thread_root"), at=time.time())
                         status = "unconfirmed" if "uncertain" in args["body"] else "accepted"
                         receipt = dict(request_id=args["request_id"], status=status)
                         if args["body"] == "Posted in #alpha.":

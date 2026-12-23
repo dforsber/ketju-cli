@@ -182,6 +182,16 @@ def check(directory):
             assert all("private question" not in str(r) for r in history()
                        if "sent" in r or ("prompt" in r and r["prompt"]["room"] != "owner_dm"))
             assert not any("other actor" in str(r["prompt"]) for r in private_turns)
+            widget = str(uuid.uuid4())
+            count = sum(r.get("private_post") == leader for r in history())
+            payloads = ["Ketju widget v1\n" + json.dumps(dict(block="food", item=food, active=True)) for food in ["thai", "pizza", "soup"]]
+            for body in payloads:
+                push(leader, body, private=True, thread_root=widget, widget_thread=widget)
+            for i, body in enumerate(payloads, start=1):
+                received = wait("private_post", leader, count + i)
+                assert received["thread_root"] == widget and received["private_text"].endswith(body)
+            assert all(wait("private_post", leader, n)["thread_root"] is None for n in [1,2])
+
             command("/quit")
             assert proc.wait(timeout=3) == 0
             diagnostic = terminal.read_text()
@@ -223,12 +233,14 @@ def check(directory):
                 assert ("Local decision:" in terminal.read_text()) == interactive
                 assert not any("sent" in r for r in history())
                 if not interactive:
-                    push("alpha","Progress fixture",private=True)
+                    progress_root = str(uuid.uuid4())
+                    push("alpha","Progress fixture",private=True,thread_root=progress_root,widget_thread=progress_root)
                     deadline=time.monotonic()+18
                     while len([r for r in history() if "private_post" in r]) < 3:
                         assert time.monotonic()<deadline
                         time.sleep(.05)
                     assert [r["private_text"] for r in history() if "private_post" in r][-2:]==["Step 1 · Running a command.","Finished."]
+                    assert all(r["thread_root"] == progress_root for r in [r for r in history() if "private_post" in r][-2:])
                     assert not any("PRIVATE SENTINEL" in r.get("private_text","") or "PRIVATE COMMAND" in r.get("private_text","") or "sent" in r for r in history())
                 proc.stdin.write("/quit\n")
                 proc.stdin.flush()
