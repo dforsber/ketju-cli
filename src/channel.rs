@@ -78,6 +78,7 @@ pub struct Channel {
     pub(crate) id: Uuid,
     persona: Uuid,
     pub(crate) connector_tools: String,
+    pub(crate) view_tool: Option<Value>,
     pub(crate) widget_tools: Vec<Value>,
     exact_lookup: bool,
     pub(crate) typing_events: bool,
@@ -265,6 +266,7 @@ impl Channel {
             id: p.channel,
             persona: p.persona,
             connector_tools: String::new(),
+            view_tool: None,
             widget_tools: Vec::new(),
             exact_lookup: false,
             typing_events: false,
@@ -320,16 +322,23 @@ impl Channel {
                                 tool["name"] == "read_messages"
                                     && tool["inputSchema"]["properties"]["message_id"].is_object()
                             });
-                            channel.widget_tools = offered.iter().filter_map(|tool| {
+                            let scoped = offered.iter().filter_map(|tool| {
                                 let name = tool["name"].as_str()?;
-                                if !app_tool(name) {return None;}
+                                if !app_tool(name) && name != "suggest_app_view" {return None;}
                                 let mut schema = tool["inputSchema"].clone();
                                 schema["properties"].as_object_mut()?.remove("channel_id");
                                 if let Some(fields)=schema["required"].as_array_mut() {
                                     fields.retain(|f| f!="channel_id");
                                 }
                                 Some(json!({"type":"function","name":name,"description":tool["description"],"inputSchema":schema}))
-                            }).collect();
+                            });
+                            for tool in scoped {
+                                if tool["name"] == "suggest_app_view" {
+                                    channel.view_tool = Some(tool);
+                                } else {
+                                    channel.widget_tools.push(tool);
+                                }
+                            }
                             channel.connector_tools = offered
                                 .iter()
                                 .filter_map(|tool| tool["name"].as_str())

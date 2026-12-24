@@ -79,7 +79,7 @@ def mcp(path):
                     record(legacy=room)
                 reply(rid, protocolVersion="2025-11-25", capabilities={"experimental": caps})
             elif method == "tools/list":
-                reply(rid, tools=([{"name":"read_app_layout"}] if os.environ.get("KETJU_TEST_LAYOUT") else []) + ([{"name": "resume_fixture_tool"}] if os.environ.get("KETJU_TEST_RESUME_TOOL") else []) + ([{"name":"set_typing"}] if os.environ.get("KETJU_TEST_TYPING") else []) + [{"name":"next_channel_activity"},{"name":"posting_permission"}] + ([{"name":"read_messages","inputSchema":{"properties":{"message_id":{"type":"string"}}}}] if os.environ.get("KETJU_TEST_EXACT") else []) + ([{"name":"open_owner_activity"}] if supports_dm else []))
+                reply(rid, tools=([{"name":"read_app_layout"},{"name":"suggest_app_view","description":"owner","inputSchema":{"type":"object","properties":{"channel_id":{},"mode":{}}}}] if os.environ.get("KETJU_TEST_LAYOUT") else []) + ([{"name": "resume_fixture_tool"}] if os.environ.get("KETJU_TEST_RESUME_TOOL") else []) + ([{"name":"set_typing"}] if os.environ.get("KETJU_TEST_TYPING") else []) + [{"name":"next_channel_activity"},{"name":"posting_permission"}] + ([{"name":"read_messages","inputSchema":{"properties":{"message_id":{"type":"string"}}}}] if os.environ.get("KETJU_TEST_EXACT") else []) + ([{"name":"open_owner_activity"}] if supports_dm else []))
             else:
                 name = msg["params"]["name"]
                 args = msg["params"]["arguments"]
@@ -97,6 +97,10 @@ def mcp(path):
                         if os.environ.get("KETJU_TEST_LIVE_ONLY"):
                             data["retained_history"] = False
                         record(dm_open=room)
+                    elif name == "suggest_app_view":
+                        assert args == {"channel_id":dm,"mode":"logs"}
+                        record(suggest=dm)
+                        data=dict(applied=False)
                     elif name == "read_app_layout":
                         assert args == {"channel_id":dm}
                         data = dict(live=False, windows=[dict(width=420)])
@@ -262,6 +266,11 @@ def model():
                         result=json.loads(next(sys.stdin))["result"]
                         assert result["success"] == bool(i)
                         if i: assert "420" in str(result)
+                    if not resumed:
+                        for i,args in enumerate([dict(channel_id="foreign"),dict(mode="logs")]):
+                            output(dict(id=f"suggest-{i}",method="item/tool/call",params=dict(threadId=thread,turnId=turn,tool="suggest_app_view",arguments=args)))
+                            result=json.loads(next(sys.stdin))["result"]
+                            assert result["success"] == bool(i)
                 output(dict(id="local-approval", method="item/commandExecution/requestApproval",
                             params=dict(threadId=thread, turnId=turn, reason="fixture reason",
                                         command="echo LOCAL_ONLY", commandActions=[dict(command="echo LOCAL_ONLY")])))

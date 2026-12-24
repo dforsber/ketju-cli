@@ -431,6 +431,7 @@ async fn tool(
             Some("schedule_owner_messages") => {
                 Ok(json!({"scheduled":schedule.add_at(serde_json::from_value(args.clone())?, root).await?}))
             }
+            Some("suggest_app_view") => crate::codex::suggest_view(channel,dm,args).await,
             Some("read_app_layout") => crate::codex::owner_layout(channel, dm, args).await,
             // Older saved Codex threads cannot acquire new tool schemas on resume.
             Some("read_channel_context") if args == &json!({"room":"@layout"}) =>

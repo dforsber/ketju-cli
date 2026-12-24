@@ -253,6 +253,7 @@ def check(directory):
                     proc.stdin.flush()
                 assert wait("private_post", "alpha", 2 if interactive else 1)["private_text"] == "Understood."
                 assert sum("layout" in r for r in history()) == 1
+                assert sum("suggest" in r for r in history()) == int(interactive)
                 assert sum("local_denial" in r for r in history()) == 1
                 assert sum("admission" in r for r in history()) == 1
                 assert not any("private_history" in r for r in history())

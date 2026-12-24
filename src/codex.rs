@@ -144,10 +144,27 @@ fn supports_layout(channel: &Channel) -> bool {
 
 pub(crate) fn add_layout_tool(tools: &mut Vec<Value>, channel: &Channel) {
     if supports_layout(channel) {
+        tools.extend(channel.view_tool.iter().cloned());
         tools.push(json!({"type":"function","name":"read_app_layout",
             "description":"Inspect recent owner app windows and authorized panes before planning an artifact or widget. CSS pixels, snapshots only. Keep layout private, fit the narrowest pane and reflow. Never infer permission to publish.",
             "inputSchema":{"type":"object","properties":{},"additionalProperties":false}}));
     }
+}
+
+pub(crate) async fn suggest_view(channel: &Channel, dm: Uuid, args: &Value) -> Result<Value> {
+    ensure!(
+        channel.view_tool.is_some() && supports_layout(channel),
+        "view suggestions unavailable"
+    );
+    let mut fields = args.as_object().context("missing view options")?.clone();
+    ensure!(
+        !fields.contains_key("channel_id"),
+        "owner destination is fixed"
+    );
+    fields.insert("channel_id".into(), json!(dm));
+    channel
+        .tool("suggest_app_view", Value::Object(fields))
+        .await
 }
 
 pub(crate) async fn owner_layout(channel: &Channel, dm: Uuid, args: &Value) -> Result<Value> {
@@ -388,13 +405,21 @@ impl Codex {
                     && p["tool"].as_str().is_some_and(|name| {
                         matches!(
                             name,
-                            "read_channel_context" | "find_public_media" | "read_app_layout"
+                            "read_channel_context"
+                                | "find_public_media"
+                                | "read_app_layout"
+                                | "suggest_app_view"
                         ) || crate::channel::app_tool(name)
                     })
                 {
-                    let result = if p["tool"] == "read_app_layout" {
+                    let result = if p["tool"] == "read_app_layout"
+                        || p["tool"] == "suggest_app_view"
+                    {
                         match &self.scope {
                             ReadScope::Owner { rooms, primary, dm } => match rooms.get(primary) {
+                                Ok(ch) if p["tool"] == "suggest_app_view" => {
+                                    suggest_view(&ch, *dm, &p["arguments"]).await
+                                }
                                 Ok(ch) => owner_layout(&ch, *dm, &p["arguments"]).await,
                                 Err(e) => Err(e),
                             },
