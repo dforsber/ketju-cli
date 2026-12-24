@@ -360,17 +360,10 @@ impl Codex {
                 if event["method"] == "item/tool/call"
                     && p["threadId"] == self.thread
                     && p["turnId"] == id
-                    && matches!(
-                        p["tool"].as_str(),
-                        Some(
-                            "read_channel_context"
-                                | "find_public_media"
-                                | "widget_catalog"
-                                | "read_widget"
-                                | "pin_widget"
-                                | "act_on_widget"
-                        )
-                    )
+                    && p["tool"].as_str().is_some_and(|name| {
+                        matches!(name, "read_channel_context" | "find_public_media")
+                            || crate::channel::app_tool(name)
+                    })
                 {
                     let result = if p["tool"] == "find_public_media" {
                         if matches!(self.scope, ReadScope::PublicDraft { media: true })
@@ -391,9 +384,9 @@ impl Codex {
                         } else {
                             Err(anyhow::anyhow!("public catalogue unavailable"))
                         }
-                    } else if let Some(
-                        name @ ("widget_catalog" | "read_widget" | "pin_widget" | "act_on_widget"),
-                    ) = p["tool"].as_str()
+                    } else if let Some(name) = p["tool"]
+                        .as_str()
+                        .filter(|name| crate::channel::app_tool(name))
                     {
                         match &self.scope {
                             ReadScope::Room(room) => {
@@ -403,7 +396,9 @@ impl Codex {
                                 Ok(ch) => ch.widget(name, p["arguments"].clone(), *dm).await,
                                 Err(e) => Err(e),
                             },
-                            _ => Err(anyhow::anyhow!("widget tool unavailable in this session")),
+                            _ => Err(anyhow::anyhow!(
+                                "widget or artifact tool unavailable in this session"
+                            )),
                         }
                     } else {
                         self.scope.read(&p["arguments"]).await

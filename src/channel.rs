@@ -10,6 +10,25 @@ use std::{
 use tokio::process::Command;
 use uuid::Uuid;
 
+/// Forward only the conversation-bound tools that this client understands.
+pub(crate) fn app_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "widget_catalog"
+            | "read_widget"
+            | "pin_widget"
+            | "act_on_widget"
+            | "restore_widget"
+            | "publish_artifact"
+            | "update_artifact"
+            | "list_artifacts"
+            | "read_artifact"
+            | "restore_artifact"
+            | "archive_artifact"
+            | "set_artifact_pin"
+    )
+}
+
 #[derive(Clone, Debug, Deserialize, serde::Serialize)]
 pub struct Arrival {
     pub id: Uuid,
@@ -303,7 +322,7 @@ impl Channel {
                             });
                             channel.widget_tools = offered.iter().filter_map(|tool| {
                                 let name = tool["name"].as_str()?;
-                                if !matches!(name, "widget_catalog" | "read_widget" | "pin_widget" | "act_on_widget") {return None;}
+                                if !app_tool(name) {return None;}
                                 let mut schema = tool["inputSchema"].clone();
                                 schema["properties"].as_object_mut()?.remove("channel_id");
                                 if let Some(fields)=schema["required"].as_array_mut() {
@@ -402,18 +421,21 @@ impl Channel {
     pub(crate) async fn widget(&self, name: &str, mut args: Value, target: Uuid) -> Result<Value> {
         ensure!(
             self.widget_tools.iter().any(|t| t["name"] == name),
-            "widget tool unavailable"
+            "widget or artifact tool unavailable"
         );
         ensure!(
             args.is_object() && args.get("channel_id").is_none(),
-            "widget target must be this conversation"
+            "app target must be this conversation"
         );
         if name != "widget_catalog" {
             args["channel_id"] = json!(target);
         }
         let request = args["request_id"].as_str().map(str::to_owned);
         let result = self.tool(name, args).await?;
-        if matches!(name, "pin_widget" | "act_on_widget") {
+        if !matches!(
+            name,
+            "widget_catalog" | "read_widget" | "list_artifacts" | "read_artifact"
+        ) {
             checked_receipt(
                 &result["receipts"][0],
                 request.as_deref().context("missing request ID")?,

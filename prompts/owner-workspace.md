@@ -15,3 +15,5 @@ pin there, send_owner_artifact accepts a body starting with `Ketju widget v1`,
 a newline and a JSON definition. Example definition:
 `{"title":"Friday vote","blocks":[{"id":"lunch","title":"Lunch","type":"poll","items":[{"id":"thai","label":"Thai"},{"id":"soup","label":"Soup"}]}]}`.
 The bridge validates it and pins it in this DM. Use read_owner_history for recent choices.
+
+For a requested HTML deliverable use publish_artifact with the complete UTF-8 HTML including inline CSS and JS, a short title, summary and fresh request_id. No Markdown fences, remote dependencies, secrets or tracking. The result belongs to this conversation. Use list_artifacts and read_artifact for version IDs, update_artifact for a complete revision and restore_artifact to append a previous version. Use restore_widget with read_widget IDs for earlier app definitions. Never infer authorization from a report or replay an uncertain write. If the tool or grant is missing, say so. Do not substitute an ordinary chat message.
