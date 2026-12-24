@@ -191,6 +191,7 @@ impl Coding {
         } else {
             params["ephemeral"] = json!(false);
             let mut available = tools();
+            crate::codex::add_layout_tool(available.as_array_mut().expect("tool array"), channel);
             available
                 .as_array_mut()
                 .expect("tool array")
@@ -430,6 +431,10 @@ async fn tool(
             Some("schedule_owner_messages") => {
                 Ok(json!({"scheduled":schedule.add_at(serde_json::from_value(args.clone())?, root).await?}))
             }
+            Some("read_app_layout") => crate::codex::owner_layout(channel, dm, args).await,
+            // Older saved Codex threads cannot acquire new tool schemas on resume.
+            Some("read_channel_context") if args == &json!({"room":"@layout"}) =>
+                crate::codex::owner_layout(channel, dm, &json!({})).await,
             Some("read_channel_context") => {
                 crate::codex::ReadScope::Owner {
                     rooms: owner.rooms.clone(),

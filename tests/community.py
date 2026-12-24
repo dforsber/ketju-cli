@@ -237,6 +237,7 @@ def check(directory):
                       "--mcp-bin", fixture, "--codex-bin", fixture, "--workspace", str(directory)]
     # First run an explicitly interactive thread, then resume it unattended.
     env["KETJU_TEST_LIVE_ONLY"] = "1"
+    env["KETJU_TEST_LAYOUT"] = "1"
     for interactive in (True, False):
         events.write_text("")
         args = workspace_args + (["--", "-c", 'approval_policy="on-request"'] if interactive else [])
@@ -251,6 +252,7 @@ def check(directory):
                     proc.stdin.write("/deny 1\n")
                     proc.stdin.flush()
                 assert wait("private_post", "alpha", 2 if interactive else 1)["private_text"] == "Understood."
+                assert sum("layout" in r for r in history()) == 1
                 assert sum("local_denial" in r for r in history()) == 1
                 assert sum("admission" in r for r in history()) == 1
                 assert not any("private_history" in r for r in history())

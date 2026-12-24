@@ -79,7 +79,7 @@ def mcp(path):
                     record(legacy=room)
                 reply(rid, protocolVersion="2025-11-25", capabilities={"experimental": caps})
             elif method == "tools/list":
-                reply(rid, tools=([{"name": "resume_fixture_tool"}] if os.environ.get("KETJU_TEST_RESUME_TOOL") else []) + ([{"name":"set_typing"}] if os.environ.get("KETJU_TEST_TYPING") else []) + [{"name":"next_channel_activity"},{"name":"posting_permission"}] + ([{"name":"read_messages","inputSchema":{"properties":{"message_id":{"type":"string"}}}}] if os.environ.get("KETJU_TEST_EXACT") else []) + ([{"name":"open_owner_activity"}] if supports_dm else []))
+                reply(rid, tools=([{"name":"read_app_layout"}] if os.environ.get("KETJU_TEST_LAYOUT") else []) + ([{"name": "resume_fixture_tool"}] if os.environ.get("KETJU_TEST_RESUME_TOOL") else []) + ([{"name":"set_typing"}] if os.environ.get("KETJU_TEST_TYPING") else []) + [{"name":"next_channel_activity"},{"name":"posting_permission"}] + ([{"name":"read_messages","inputSchema":{"properties":{"message_id":{"type":"string"}}}}] if os.environ.get("KETJU_TEST_EXACT") else []) + ([{"name":"open_owner_activity"}] if supports_dm else []))
             else:
                 name = msg["params"]["name"]
                 args = msg["params"]["arguments"]
@@ -97,6 +97,10 @@ def mcp(path):
                         if os.environ.get("KETJU_TEST_LIVE_ONLY"):
                             data["retained_history"] = False
                         record(dm_open=room)
+                    elif name == "read_app_layout":
+                        assert args == {"channel_id":dm}
+                        data = dict(live=False, windows=[dict(width=420)])
+                        record(layout=dm)
                     elif name == "set_typing":
                         assert args["channel_id"] in [channel, dm] and set(args) <= {"channel_id", "active", "thread_root"}
                         record(typing=room, target=args["channel_id"], writing=args["active"], thread_root=args.get("thread_root"), dm=args["channel_id"] == dm)
@@ -216,6 +220,9 @@ def model():
             if p.get("sandbox") == "workspace-write":
                 expected = "on-request" if 'approval_policy="on-request"' in sys.argv else "never"
                 assert p["approvalPolicy"] == expected and p["approvalsReviewer"] == "user"
+                resumed = method == "thread/resume"
+                if os.environ.get("KETJU_TEST_LAYOUT") and not resumed:
+                    assert "read_app_layout" in [t["name"] for t in p["dynamicTools"]]
                 instructions = p["developerInstructions"]
                 assert "Owners can ask you in a DM to post" in instructions
                 assert "Answer conversational questions directly" in instructions
@@ -248,6 +255,13 @@ def model():
                     output(dict(method="item/completed",params=dict(threadId=thread,turnId=turn,item=dict(type="agentMessage",phase="final_answer",text="Finished."))))
                     output(dict(method="turn/completed",params=dict(threadId=thread,turn=dict(id=turn,status="completed"))))
                     continue
+                if os.environ.get("KETJU_TEST_LAYOUT"):
+                    for i,(name,args) in enumerate([("read_app_layout",dict(channel_id="foreign")),
+                            ("read_channel_context",dict(room="@layout")) if resumed else ("read_app_layout",{})]):
+                        output(dict(id=f"layout-{i}",method="item/tool/call",params=dict(threadId=thread,turnId=turn,tool=name,arguments=args)))
+                        result=json.loads(next(sys.stdin))["result"]
+                        assert result["success"] == bool(i)
+                        if i: assert "420" in str(result)
                 output(dict(id="local-approval", method="item/commandExecution/requestApproval",
                             params=dict(threadId=thread, turnId=turn, reason="fixture reason",
                                         command="echo LOCAL_ONLY", commandActions=[dict(command="echo LOCAL_ONLY")])))
