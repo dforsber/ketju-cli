@@ -138,14 +138,21 @@ fn owner_status(listing: &Value) -> &'static str {
 }
 
 /// Select only the ready public binding advertised for this persona by its own connector.
-fn general_binding(listing: &Value, persona: Uuid, primary: Uuid) -> Option<Uuid> {
-    if listing["agent"]["actor_id"] != persona.to_string() {
+fn public_binding(listing: &Value, persona: Uuid, primary: Uuid, query: &str) -> Option<Uuid> {
+    let name = query.strip_prefix('#').unwrap_or(query);
+    if name.is_empty()
+        || name.len() > 256
+        || name.chars().any(char::is_control)
+        || listing["agent"]["actor_id"] != persona.to_string()
+    {
         return None;
     }
     let rooms = listing["conversations"].as_array()?;
+    // Only the connector can grant a reader. Labels are lookup hints, and
+    // ambiguous names or IDs must never silently select another conversation.
     let mut candidates = rooms
         .iter()
-        .filter(|room| room["name"] == "general" && room["kind"] == "channel");
+        .filter(|room| room["kind"] == "channel" && (room["name"] == name || room["id"] == name));
     let room = candidates.next()?;
     let id = Uuid::parse_str(room["id"].as_str()?).ok()?;
     let role_matches = if id == primary {
@@ -154,9 +161,16 @@ fn general_binding(listing: &Value, persona: Uuid, primary: Uuid) -> Option<Uuid
         room["role"] == "read_only"
     };
     (role_matches
+        && !id.is_nil()
+        && id.to_string() == room["id"].as_str()?
+        && (room.get("visibility").is_none() || room["visibility"] == "public")
         && room["ready"] == true
         && candidates.next().is_none()
-        && rooms.iter().filter(|r| r["id"] == room["id"]).count() == 1)
+        && rooms
+            .iter()
+            .filter(|r| r["id"].as_str().and_then(|v| Uuid::parse_str(v).ok()) == Some(id))
+            .count()
+            == 1)
         .then_some(id)
 }
 
@@ -207,6 +221,9 @@ fn admission_error(status: &Value) -> String {
         .filter(|v| (100..600).contains(v))
         .map(|v| format!(", HTTP {v}"))
         .unwrap_or_default();
+    if code == "grant_expired" {
+        return "Machine approval expired (grant_expired). Run the MCP connector with the original profile and --pair, approve in KetjuAI → Agents → Connect an agent, then restart Ketju.".into();
+    }
     format!("MCP {operation} failed ({code}{http})")
 }
 
@@ -710,21 +727,21 @@ impl Channel {
         self.posting_enabled
             .store(enabled, std::sync::atomic::Ordering::Relaxed);
     }
-    pub async fn status(&self) -> Result<()> {
+    pub async fn status(&self, alias: &str) -> Result<()> {
         // An owner can approve on another device. Only an explicit status
         // check asks the connector to refresh the decision on this session.
         if self.posting_control
-            && let Err(e) = self.posting_decision("status").await
+            && let Err(e) = self.posting_decision("status", alias).await
         {
             eprintln!("Public posting approval: {e:#}");
         }
         self.read_status().await
     }
 
-    pub async fn general(&self) -> Result<Uuid> {
+    pub async fn public_reader(&self, query: &str) -> Result<Uuid> {
         let listing = self.tool("list_conversations", json!({})).await?;
-        general_binding(&listing, self.persona, self.id)
-            .context("#general has no ready public reader on this session")
+        public_binding(&listing, self.persona, self.id, query)
+            .context("public reader unavailable or ambiguous on this session")
     }
 
     pub async fn read_status(&self) -> Result<()> {
@@ -764,25 +781,30 @@ impl Channel {
         } else {
             "unavailable or connecting"
         };
-        let general = if general_binding(&listing, self.persona, self.id).is_some() {
-            "ready"
-        } else {
-            "unavailable on this session"
-        };
         eprintln!("Public channel reader: {reading}.");
-        eprintln!("#general reader: {general}.");
+        for room in rooms.iter().filter(|r| r["role"] == "read_only") {
+            if let Some(name) = room["name"].as_str()
+                && public_binding(&listing, self.persona, self.id, name).is_some()
+            {
+                eprintln!("#{name} reader: ready.");
+            }
+        }
         eprintln!("Public posting: {posting}. Owner DM stream: {owner}.");
         Ok(())
     }
 
-    pub async fn posting(&self) -> Result<()> {
-        self.posting_decision("request").await
+    pub async fn posting(&self, alias: &str) -> Result<()> {
+        self.posting_decision("request", alias).await
     }
 
-    async fn posting_decision(&self, action: &str) -> Result<()> {
+    async fn posting_decision(&self, action: &str, alias: &str) -> Result<()> {
         let decision = self
             .tool("posting_permission", json!({"action":action}))
             .await?;
+        if action == "status" && decision["status"] == "no_saved_approval" {
+            eprintln!("No saved public posting approval. Request it with /approve {alias}.");
+            return Ok(());
+        }
         let state = decision["status"]
             .as_str()
             .filter(|s| {
@@ -798,7 +820,7 @@ impl Channel {
                 .as_str()
                 .filter(|s| s.len() == 8 && s.bytes().all(|b| b.is_ascii_hexdigit()))
         {
-            eprintln!("Review request {reference} in Agent Channels → Agents.");
+            eprintln!("Review request {reference} in KetjuAI → Agents.");
         }
         Ok(())
     }
@@ -953,6 +975,16 @@ pub(crate) fn rich_args(args: &mut Value, format: Option<&str>, image: Option<Uu
 #[cfg(test)]
 mod status_tests {
     use super::*;
+
+    #[test]
+    fn expired_consent_needs_operator_pairing_instead_of_transport_retries() {
+        let status = json!({"operation":"credential","reason":"grant_expired"});
+        assert!(!transient_admission(&status));
+        let message = admission_error(&status);
+        assert!(message.contains("--pair"));
+        assert!(message.contains("Connect an agent"));
+        assert!(!message.contains("--forget"));
+    }
     #[test]
     fn distinguishes_private_authority_from_reader_startup() {
         for (status, detail) in [
@@ -972,6 +1004,46 @@ mod status_tests {
 mod public_grant_tests {
     use super::*;
     #[test]
+    fn resolves_renamed_reader_without_a_starter_channel() {
+        let actor = Uuid::from_u128(11);
+        let primary = Uuid::from_u128(12);
+        let other = Uuid::from_u128(13);
+        let room =
+            json!({"id":other,"kind":"channel","role":"read_only","name":"design","ready":true});
+        let lookup = |name, rows| {
+            public_binding(
+                &json!({"agent":{"actor_id":actor},"conversations":rows}),
+                actor,
+                primary,
+                name,
+            )
+        };
+        assert_eq!(lookup("design", json!([room])), Some(other));
+        assert_eq!(lookup("general", json!([room])), None);
+        assert_eq!(
+            lookup(
+                "design",
+                json!([room,{"id":primary,"kind":"channel","name":"design","role":"primary","ready":true}])
+            ),
+            None
+        );
+        assert_eq!(
+            lookup(
+                "design",
+                json!([room,{"id":other,"kind":"direct","role":"owner"}])
+            ),
+            None
+        );
+        assert_eq!(
+            lookup(
+                "design",
+                json!([{ "visibility":"private", "id":other,"kind":"channel","role":"read_only","name":"design","ready":true}])
+            ),
+            None
+        );
+    }
+
+    #[test]
     fn supplemental_reader_requires_one_ready_role_for_this_persona() {
         let actor = Uuid::new_v4();
         let primary = Uuid::new_v4();
@@ -980,11 +1052,16 @@ mod public_grant_tests {
             json!({"id":id,"kind":"channel","role":"read_only","name":"general","ready":true});
         let listing = |rows: Value| json!({"agent":{"actor_id":actor},"conversations":rows});
         assert_eq!(
-            general_binding(&listing(json!([row])), actor, primary),
+            public_binding(&listing(json!([row])), actor, primary, "general"),
             Some(id)
         );
         assert_eq!(
-            general_binding(&listing(json!([row])), Uuid::new_v4(), primary),
+            public_binding(
+                &listing(json!([row])),
+                Uuid::from_u128(4),
+                primary,
+                "general"
+            ),
             None
         );
         for (field, wrong) in [
@@ -997,19 +1074,20 @@ mod public_grant_tests {
             let mut mutated = row.clone();
             mutated[field] = wrong;
             assert_eq!(
-                general_binding(&listing(json!([mutated])), actor, primary),
+                public_binding(&listing(json!([mutated])), actor, primary, "general"),
                 None
             );
         }
         assert_eq!(
-            general_binding(&listing(json!([row, row])), actor, primary),
+            public_binding(&listing(json!([row, row])), actor, primary, "general"),
             None
         );
         assert_eq!(
-            general_binding(
+            public_binding(
                 &listing(json!([row,{"id":id,"kind":"direct","role":"owner"}])),
                 actor,
-                primary
+                primary,
+                "general"
             ),
             None
         );

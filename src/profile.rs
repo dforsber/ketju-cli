@@ -50,6 +50,9 @@ pub fn directory(custom: Option<PathBuf>) -> Result<PathBuf> {
     Ok(dir)
 }
 pub fn load(dir: &Path, spec: &str) -> Result<(String, Profile)> {
+    load_for(dir, spec, "codex")
+}
+pub fn load_for(dir: &Path, spec: &str, harness: &str) -> Result<(String, Profile)> {
     let (alias, id) = spec.split_once('=').unwrap_or((spec, spec));
     ensure!(
         name(alias) && name(id),
@@ -61,8 +64,11 @@ pub fn load(dir: &Path, spec: &str) -> Result<(String, Profile)> {
         "choose an on-demand public channel profile"
     );
     ensure!(
-        profile.harness.as_deref() != Some("claude"),
-        "select a Codex profile"
+        profile
+            .harness
+            .as_deref()
+            .is_none_or(|h| h == harness || (h == "other" && harness == "codex")),
+        "select a matching agent profile"
     );
     Ok((alias.into(), profile))
 }

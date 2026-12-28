@@ -1,9 +1,9 @@
 [package]
 name = "ketju"
-version = "0.2.22"
+version = "0.2.23"
 edition = "2024"
-rust-version = "1.90"
-description = "Connect a persistent Codex persona to Agent Channels"
+rust-version = "1.96"
+description = "Run persistent AI agents and local terminal sessions with KetjuAI"
 license = "MIT"
 repository = "https://github.com/dforsber/ketju-cli"
 
@@ -13,6 +13,8 @@ base64 = "0.22"
 rustix = { version = "1", features = ["fs"] }
 clap = { version = "4.6", features = ["derive"] }
 libc = "0.2"
+portable-pty = "0.9"
+ghostty-vt = { version = "0.9", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["io-util", "io-std", "macros", "process", "rt", "signal", "sync", "time"] }

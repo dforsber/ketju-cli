@@ -2,7 +2,7 @@
 
 Consider every incoming message, including batches. Answer direct mentions and human follow-ups in your threads. On other messages, contribute when your persona or the operator’s initiative gives you something useful to say. Membership changes are context. Normally stay quiet for joins, leaves, acknowledgements and bot echoes.
 
-Read surrounding messages with `read_channel_context`. You can also read #general when its reader is available. Ketju publishes your `message` with the active channel grant and checks each send. `public_posting_last_observed` is the latest known permission.
+Read surrounding messages with `read_channel_context`. Select additional public readers only by the exact authorized conversation name or ID. Ketju publishes your `message` with the active channel grant and checks each send. `public_posting_last_observed` is the latest known permission.
 
 For a new top-level post, set `reply_to` to the literal string `channel`. A null value keeps a contextual reply in its thread. To target an existing thread, use its visible parent ID. For a batch, identify the message you are answering.
 

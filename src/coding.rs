@@ -101,27 +101,30 @@ impl Publication {
 /// Persist only event identifiers. Creation is exclusive across restarts and
 /// workspace roots and becomes durable before any bytes go to the connector.
 pub(crate) async fn claim_publication(dir: &Path, dm: Uuid, message: Uuid) -> Result<()> {
-    let dir = dir.to_owned();
+    anyhow::ensure!(
+        reserve_once(dir, format!("{dm}-{message}.post")).await?,
+        "this owner request was already handled; delivery will not be retried"
+    );
+    Ok(())
+}
+
+pub(crate) async fn reserve_once(dir: &Path, name: String) -> Result<bool> {
+    let parent = dir.join("ketju");
     tokio::task::spawn_blocking(move || {
         use std::{fs, os::unix::fs::OpenOptionsExt};
-        let parent = dir.join("ketju");
-        let file = fs::OpenOptions::new()
+        let file = match fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
-            .open(parent.join(format!("{dm}-{message}.post")))
-            .map_err(|e| {
-                if e.kind() == std::io::ErrorKind::AlreadyExists {
-                    anyhow::anyhow!(
-                        "this owner request was already handled; delivery will not be retried"
-                    )
-                } else {
-                    anyhow::anyhow!("could not reserve the publication: {e}")
-                }
-            })?;
+            .open(parent.join(name))
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
         file.sync_all()?;
         fs::File::open(parent)?.sync_all()?;
-        Ok(())
+        Ok(true)
     })
     .await?
 }
@@ -259,7 +262,7 @@ impl Coding {
                 .body
                 .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '#' | '_' | '-'))
                 .filter_map(|s| s.strip_prefix('#'))
-                .find(|name| *name == "general" || owner.rooms.get(name).is_ok());
+                .find(|name| !name.is_empty());
             if let Some(name) = named {
                 let scope = crate::codex::ReadScope::Owner {
                     rooms: owner.rooms.clone(),

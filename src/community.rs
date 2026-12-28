@@ -6,6 +6,7 @@ use tokio::{sync::mpsc, task::JoinSet};
 use uuid::Uuid;
 
 pub struct Options {
+    pub stream: Option<crate::stream_agent::Kind>,
     pub quiet_progress: bool,
     pub workspace: Option<crate::workspace::Workspace>,
     pub rooms: Vec<String>,
@@ -56,6 +57,7 @@ pub async fn follow(
         )
         .await;
         opts.live_rooms.remove(&alias);
+        crate::stream_agent::status("disconnected");
         let Err(error) = result else { return Ok(()) };
         if !crate::channel::transient_reader(&error) {
             return Err(error);
@@ -146,7 +148,7 @@ async fn attached(
     eprintln!("[{alias}] following as @{}", profile.handle);
     let mut recent = VecDeque::<Value>::new();
     let mut history = Box::pin(channel.recent());
-    let mut awaiting_history = true;
+    let mut awaiting_history = opts.stream.is_none();
     let typing = crate::typing::Typing::new(&channel, channel.id);
     let mut model = None;
     let mut updates = VecDeque::<Value>::new();
@@ -184,7 +186,7 @@ async fn attached(
                     continue;
                 }
                 Some(Input::Status) => {
-                    if let Err(e) = channel.status().await { eprintln!("[{alias}] {e:#}"); }
+                    if let Err(e) = channel.status(&alias).await { eprintln!("[{alias}] {e:#}"); }
                     continue;
                 }
                 Some(Input::Inbox) => {
@@ -192,7 +194,7 @@ async fn attached(
                     continue;
                 }
                 Some(Input::Posting) => {
-                    if let Err(e) = channel.posting().await { eprintln!("[{alias}] {e:#}"); }
+                    if let Err(e) = channel.posting(&alias).await { eprintln!("[{alias}] {e:#}"); }
                     continue;
                 }
                 Some(Input::Say(text)) => {
@@ -202,9 +204,11 @@ async fn attached(
                 Some(Input::Goal(goal)) => (json!({"operator_goal": goal}), None, Vec::new(), true, None),
             },
             batch = inbox.receive(channel.replies_only()) => {
+                let batch = batch?;
+                if opts.stream.is_some() {continue;}
                 let mut rows = Vec::new();
                 let mut membership = Vec::new();
-                for item in batch? {
+                for item in batch {
                     match item {
                         crate::channel::RoomActivity::Message(row) => rows.push(row),
                         crate::channel::RoomActivity::Membership(change) => membership.push(change),
@@ -246,6 +250,10 @@ async fn attached(
                 (event, parent, ids, false, widget_thread)
             }
         };
+        // An unattended private coding process must never consume public input.
+        if opts.stream.is_some() {
+            continue;
+        }
         let addressed = trigger
             .get("mention")
             .or_else(|| trigger.get("thread_reply"));

@@ -156,12 +156,14 @@ pub async fn follow(
                 .owner_listening
                 .store(false, std::sync::atomic::Ordering::Relaxed);
             self.1.send_replace(None);
+            crate::stream_agent::status("disconnected");
         }
     }
     let _listening = Listener(&channel, &worker.link);
     channel
         .owner_listening
         .store(true, std::sync::atomic::Ordering::Relaxed);
+    crate::stream_agent::status("listening");
     eprintln!(
         "[owner DM] listening as @{} (private replies enabled)",
         profile.handle
@@ -188,6 +190,7 @@ async fn serve(
         crate::schedule::Target::Private(link.clone()),
     )
     .await?;
+    let mut stream_session = None;
     let mut model = None;
     let mut coding = None;
     let mut publications = tokio::task::JoinSet::new();
@@ -205,6 +208,17 @@ async fn serve(
                 seen.pop_front();
             }
             seen.push_back((dm, message.id));
+            // An owner turn can execute tools before a DM receipt exists.
+            // Reserve it before invoking any provider, even across a restart.
+            if std::env::var_os("KETJU_MANAGED_RUN").is_some() {
+                let key = format!(
+                    "{}-{}-{}-{}-{dm}-{}.turn",
+                    profile.owner, profile.tenant, profile.catalog, profile.persona, message.id
+                );
+                if !crate::coding::reserve_once(&opts.profile_dir, key).await? {
+                    continue;
+                }
+            }
             eprintln!("[owner DM] received a new message");
             let Session {
                 channel,
@@ -223,6 +237,27 @@ async fn serve(
                 .await
                 {
                     eprintln!("[owner DM] truncation notice: {e:#}");
+                }
+                continue;
+            }
+            if let Some(kind) = opts.stream {
+                let _typing = typing.start(root);
+                let result = crate::stream_agent::turn(
+                    &mut stream_session,
+                    kind,
+                    opts,
+                    profile,
+                    dm,
+                    &message.body,
+                )
+                .await;
+                let text = result.unwrap_or_else(|_| {
+                    stream_session = None;
+                    crate::stream_agent::status("provider_error");
+                    "The local AI CLI could not finish this turn. Check its login and permissions on the host. The request was not repeated.".into()
+                });
+                if let Err(e) = reply(&connected(&mut link).await?.channel, root, &text).await {
+                    eprintln!("[owner DM] {e:#}; no retry");
                 }
                 continue;
             }
@@ -488,6 +523,7 @@ async fn serve(
                     {
                         Ok(c) => coding = Some(c),
                         Err(e) => {
+                            crate::stream_agent::status("provider_error");
                             eprintln!("[owner DM · workspace] {e:#}");
                             continue;
                         }
@@ -512,6 +548,11 @@ async fn serve(
                         publication.as_mut(),
                     )
                     .await;
+                crate::stream_agent::status(if result.is_ok() {
+                    "ready"
+                } else {
+                    "provider_error"
+                });
                 let channel = connected(&mut link).await?.channel;
                 if let Some(post) = publication {
                     if let Err(e) = result {

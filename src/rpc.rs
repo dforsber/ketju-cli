@@ -91,11 +91,8 @@ impl Peer {
         let replies = stdin.clone();
         let reader = tokio::spawn(async move {
             let mut line = Vec::new();
-            loop {
-                // read_until on its own can allocate without a limit.
-                let Ok(chunk) = input.fill_buf().await else {
-                    break;
-                };
+            // read_until on its own can allocate without a limit.
+            while let Ok(chunk) = input.fill_buf().await {
                 if chunk.is_empty() {
                     break;
                 }

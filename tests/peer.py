@@ -232,6 +232,8 @@ def model():
                 assert "Answer conversational questions directly" in instructions
                 assert "posting_permission" in instructions and "next_owner_activity" in instructions
                 thread = p.get("threadId", thread)
+                if os.environ.get("KETJU_AUDIT") == "workspace":
+                    record(workspace_thread=thread, resumed=resumed)
                 output(dict(id=rid, result=dict(thread=dict(id=thread), approvalPolicy=expected)))
                 continue
             assert p["isolatedDynamicTools"] and [t["name"] for t in p["dynamicTools"]] in ([], ["read_channel_context"], ["find_public_media"]) and p["approvalPolicy"] == "never"

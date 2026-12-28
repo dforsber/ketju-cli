@@ -2,6 +2,7 @@ mod channel;
 mod codex;
 mod coding;
 mod community;
+mod host;
 mod inbox;
 mod owner;
 mod owner_post;
@@ -10,6 +11,7 @@ mod progress;
 mod public_media;
 mod rpc;
 mod schedule;
+mod stream_agent;
 mod typing;
 mod workspace;
 
@@ -38,6 +40,16 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Action {
+    /// Manage this user's persistent terminal host and shared MCP gateway.
+    Host {
+        #[command(subcommand)]
+        command: host::Command,
+    },
+    /// Import exported workspace data.
+    Import {
+        #[command(subcommand)]
+        source: ImportSource,
+    },
     /// List this machine's exported personas and profile names without connecting.
     Personas {
         #[arg(long)]
@@ -50,7 +62,32 @@ enum Action {
     },
 }
 #[derive(Subcommand)]
+enum ImportSource {
+    /// Print the DuckDB views for an extracted single-workspace Slack JSON export.
+    SlackSql,
+    /// Build a private, local Slack migration bundle from a single-workspace JSON ZIP.
+    Slack {
+        archive: PathBuf,
+        /// New output ZIP containing the source, indexed history, originals and report.
+        #[arg(long)]
+        output: PathBuf,
+        /// Slack workspace ID. Required if the export does not identify a single team.
+        #[arg(long)]
+        team_id: Option<String>,
+        /// Optional directory of original files named by Slack file ID.
+        #[arg(long)]
+        files_dir: Option<PathBuf>,
+        /// Collect missing Slack-hosted originals using SLACK_TOKEN with files:read.
+        #[arg(long)]
+        download_files: bool,
+    },
+}
+#[derive(Subcommand)]
 enum Provider {
+    /// Handle owner DMs in a persistent Claude Code process. No public coding tools.
+    Claude(StreamArgs),
+    /// Handle owner DMs with a local stream-json compatible adapter.
+    Adapter(StreamArgs),
     /// Keep a Codex chat thread per joined channel.
     Codex {
         /// Approved public channel profile. Repeat for more rooms, optionally as room=profile.
@@ -78,6 +115,23 @@ enum Provider {
         codex_args: Vec<std::ffi::OsString>,
     },
 }
+#[derive(clap::Args)]
+struct StreamArgs {
+    #[arg(long)]
+    profile: String,
+    #[arg(long)]
+    profile_dir: Option<PathBuf>,
+    #[arg(long)]
+    mcp_bin: Option<PathBuf>,
+    #[arg(long)]
+    workspace: PathBuf,
+    /// Local executable. Defaults to claude for Claude Code.
+    #[arg(long)]
+    provider_bin: Option<PathBuf>,
+    #[arg(last = true, allow_hyphen_values = true)]
+    args: Vec<std::ffi::OsString>,
+}
+
 struct Joined {
     _lock: File,
     generation: Uuid,
@@ -258,6 +312,42 @@ fn configuration(dir: &Path, specs: Vec<String>) -> Result<BTreeMap<String, Prof
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let provider = match Cli::parse().command {
+        Action::Host { command } => return host::run(command),
+        Action::Import {
+            source: ImportSource::SlackSql,
+        } => {
+            print!("{}", include_str!("../sql/slack_export.sql"));
+            return Ok(());
+        }
+        Action::Import {
+            source:
+                ImportSource::Slack {
+                    archive,
+                    output,
+                    team_id,
+                    files_dir,
+                    download_files,
+                },
+        } => {
+            use std::os::unix::process::CommandExt;
+            let mut cmd = std::process::Command::new("python3");
+            cmd.args(["-I", "-B", "-c", include_str!("slack_import.py")])
+                .arg("--output")
+                .arg(output);
+            if let Some(team) = team_id {
+                cmd.arg("--team-id").arg(team);
+            }
+            if let Some(dir) = files_dir {
+                cmd.arg("--files-dir").arg(dir);
+            }
+            if download_files {
+                cmd.arg("--download-files");
+            } else {
+                cmd.env_remove("SLACK_TOKEN");
+            }
+            return Err(cmd.arg("--").arg(archive).exec())
+                .context("launch Slack importer with Python 3.9+");
+        }
         Action::Personas { profile_dir } => {
             let dir = match profile::directory(profile_dir) {
                 Ok(dir) => dir,
@@ -278,27 +368,67 @@ async fn main() -> Result<()> {
         }
         Action::Run { provider } => provider,
     };
-    let Provider::Codex {
-        profiles,
-        profile_dir,
-        initiative,
-        workspaces,
-        mcp_bin,
-        quiet_progress,
-        codex_bin,
-        codex_args,
-    } = provider;
-    ensure!(
-        initiative
-            .as_ref()
-            .is_none_or(|s| !s.trim().is_empty() && s.len() <= 2048),
-        "provide an initiative goal up to 2048 bytes"
-    );
-    codex::check_app_server_args(&codex_bin, &codex_args).await?;
-    let dir = profile::directory(profile_dir)?;
-    let configured = configuration(&dir, profiles)?;
+    let stream = match &provider {
+        Provider::Claude(_) => Some(stream_agent::Kind::Claude),
+        Provider::Adapter(_) => Some(stream_agent::Kind::Adapter),
+        _ => None,
+    };
+    let (dir, configured, initiative, workspaces, mcp_bin, quiet_progress, codex_bin, codex_args) =
+        match provider {
+            Provider::Codex {
+                profiles,
+                profile_dir,
+                initiative,
+                workspaces,
+                mcp_bin,
+                quiet_progress,
+                codex_bin,
+                codex_args,
+            } => {
+                ensure!(
+                    initiative
+                        .as_ref()
+                        .is_none_or(|s| !s.trim().is_empty() && s.len() <= 2048),
+                    "provide an initiative goal up to 2048 bytes"
+                );
+                codex::check_app_server_args(&codex_bin, &codex_args).await?;
+                let dir = profile::directory(profile_dir)?;
+                let rooms = configuration(&dir, profiles)?;
+                (
+                    dir,
+                    rooms,
+                    initiative,
+                    workspaces,
+                    mcp_bin,
+                    quiet_progress,
+                    codex_bin,
+                    codex_args,
+                )
+            }
+            Provider::Claude(args) | Provider::Adapter(args) => {
+                let dir = profile::directory(args.profile_dir)?;
+                let kind = stream.expect("stream provider");
+                let bin = match (args.provider_bin, kind) {
+                    (Some(path), _) => path,
+                    (None, stream_agent::Kind::Claude) => "claude".into(),
+                    _ => anyhow::bail!("provide --provider-bin for the stream-json adapter"),
+                };
+                let (alias, p) = profile::load_for(&dir, &args.profile, kind.harness())?;
+                (
+                    dir,
+                    BTreeMap::from([(alias, p)]),
+                    None,
+                    vec![args.workspace],
+                    args.mcp_bin,
+                    true,
+                    bin,
+                    args.args,
+                )
+            }
+        };
     let names: Vec<_> = configured.keys().cloned().collect();
     let opts = Arc::new(Options {
+        stream,
         rooms: names.clone(),
         workspace: workspace::Workspace::new(workspaces)?,
         joined: Default::default(),
@@ -331,9 +461,13 @@ async fn main() -> Result<()> {
     for name in names {
         app.join(&name)?;
     }
-    eprintln!(
-        "Listening to channel messages, thread replies and owner DMs. Type /help for commands."
-    );
+    if stream.is_some() {
+        eprintln!("Listening to authenticated owner DMs only. Type /help for commands.");
+    } else {
+        eprintln!(
+            "Listening to channel messages, thread replies and owner DMs. Type /help for commands."
+        );
+    }
     // A terminal can stay open indefinitely. Its blocked read must never hold up shutdown.
     let (keys, mut lines) = mpsc::channel(16);
     std::thread::spawn(move || {
